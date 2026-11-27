@@ -1447,6 +1447,7 @@ def alignmentToRow(alignment, alignmentRow, alignType):
         # get 2x2 matrix and check if negative
         flip = bool(np.linalg.det(matrix[0:2, 0:2]) < 0)
         if flip:
+            matrix = matrix.copy()
             matrix[0, :2] *= -1.  # invert only the first two columns keep x
             matrix[2, 2] = 1.  # set 3D rot
         else:
@@ -1455,6 +1456,7 @@ def alignmentToRow(alignment, alignmentRow, alignType):
     elif alignType == ALIGN_3D:
         flip = bool(np.linalg.det(matrix[0:3, 0:3]) < 0)
         if flip:
+            matrix = matrix.copy()
             matrix[0, :4] *= -1.  # now, invert first line including x
             matrix[3, 3] = 1.  # set 3D rot
         else:
