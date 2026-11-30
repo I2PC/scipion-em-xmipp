@@ -106,9 +106,15 @@ class Plugin(pwem.Plugin):
             'PATH': getXmippPath('bin'),
             'LD_LIBRARY_PATH': getXmippPath('lib'),
             'PYTHONPATH': getXmippPath('pylib')}, position=pos)
+
+        # Add libraries from Xmipp Conda environment (Python 3.11)
+        xmippEnv = cls.getVar('XMIPP3_ENV_HOME')
+        if xmippEnv:
+            environ.addLibrary(os.path.join(xmippEnv, 'lib'))
+
         environ['XMIPP_HOME'] = getXmippPath()
 
-        # Add path to python lib folder
+        # Add path to Python lib folder
         environ.addLibrary(Config.getPythonLibFolder())
 
         return environ
@@ -203,7 +209,10 @@ class Plugin(pwem.Plugin):
 	            )
 
         ## EXTRA PACKAGES ##
+        print("DEBUG: defineBinaries called")
+        print(f"DEBUG: environment={os.environ.get('CONDA_PREFIX')}")
         installDeepLearningToolkit(cls, env)
+        print("DEBUG: DLTK registration completed")
 
     @classmethod
     def __getBundleDirectory(cls):
