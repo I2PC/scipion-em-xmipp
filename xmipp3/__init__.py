@@ -111,24 +111,18 @@ class Plugin(pwem.Plugin):
 
         # Add libraries from Xmipp Conda environment
         if cls.__check_INSTALL_CONDA_DEPENDENCIES():
-            print(f' conda xmipp3 env: {cls.__check_INSTALL_CONDA_DEPENDENCIES()}')
             condaPrefix = os.environ.get('CONDA_PREFIX')
-
             if condaPrefix:
                 condaBase = os.path.dirname(os.path.dirname(condaPrefix))
                 xmippEnv = os.path.join(condaBase, 'envs', xmipp3_env_name)
                 xmippLib = os.path.join(xmippEnv, 'lib')
-
                 if os.path.isdir(xmippLib):
                     environ.addLibrary(xmippLib)
-                    print('Libs xmipp3 added')
                 else:
                     print(f"WARNING: Xmipp Conda libraries not found: {xmippLib}")
             else:
                 print("WARNING: CONDA_PREFIX is not defined. "
                       "Cannot locate Xmipp Conda environment.")
-        else:
-            print('NO CONDA XMIPP3 ENV')
         environ['XMIPP_HOME'] = getXmippPath()
 
         # Add path to Python lib folder
