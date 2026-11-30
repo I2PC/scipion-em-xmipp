@@ -313,6 +313,45 @@ class _LateVisibleMicHarness:
         return micDict
 
 
+class _PickedMicsSet:
+    def __init__(self, names):
+        self._names = names
+
+    def getUniqueValues(self, attribute):
+        if attribute != "_micName":
+            raise AssertionError("Unexpected attribute: %s" % attribute)
+        return list(self._names)
+
+    def close(self):
+        pass
+
+
+class _LeftOutHarness:
+    """ Every input closed: micrographs picked, CTFs estimated for some. """
+    _reportLeftOut = XmippProtExtractParticles._reportLeftOut
+
+    def __init__(self, picked, withCtf, scheduled, other=None):
+        self._picked = _PickedMicsSet(picked)
+        self._ctfMicNames = set(withCtf)
+        self._otherMicNames = set(other or [])
+        self._other = other is not None
+        self.micDict = {name: object() for name in scheduled}
+        self.inputCoordinates = object()
+        self.messages = []
+
+    def _loadLogicalSet(self, _pointer):
+        return self._picked
+
+    def _useCTF(self):
+        return True
+
+    def _micsOther(self):
+        return self._other
+
+    def info(self, message):
+        self.messages.append(message)
+
+
 class TestXmippExtractParticlesStreamingRegression(unittest.TestCase):
 
     def testMissingConvertedCoordinatesFailsExtractionStep(self):
@@ -404,6 +443,32 @@ class TestXmippExtractParticlesStreamingRegression(unittest.TestCase):
         self.assertEqual(
             {'mic_003'},
             XmippProtExtractParticles._getFinishedProcessedMicKeys(protocol))
+
+    def testPickedMicrographsWithoutCtfDoNotKeepTheRunWaiting(self):
+        # The CTF estimation failed for mic_002: it is never extracted, so it
+        # must not be waited for once every input is closed
+        protocol = _LeftOutHarness(["mic_001", "mic_002", "mic_003"], ["mic_001", "mic_003"],
+                                   ["mic_001", "mic_003"])
+
+        self.assertTrue(XmippProtExtractParticles._areAllMicsProcessed(protocol))
+        self.assertEqual(protocol.messages, [
+            "1 micrograph(s) have coordinates but no CTF: they are left out: mic_002"])
+        # Said once
+        XmippProtExtractParticles._areAllMicsProcessed(protocol)
+        self.assertEqual(len(protocol.messages), 1)
+
+    def testAnExtractableMicrographNotYetScheduledIsWaitedFor(self):
+        protocol = _LeftOutHarness(["mic_001", "mic_002"], ["mic_001", "mic_002"], ["mic_001"])
+
+        self.assertFalse(XmippProtExtractParticles._areAllMicsProcessed(protocol))
+        self.assertEqual(protocol.messages, [])
+
+    def testOtherMicrographsMissingAreLeftOutToo(self):
+        protocol = _LeftOutHarness(["mic_001", "mic_002"], ["mic_001", "mic_002"], ["mic_001"],
+                                   other=["mic_001"])
+
+        self.assertTrue(XmippProtExtractParticles._areAllMicsProcessed(protocol))
+        self.assertIn("mic_002", protocol.messages[0])
 
     def testClosedInputRecoversLateVisibleMicBelowWatermark(self):
         protocol = _LateVisibleMicHarness()

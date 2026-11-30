@@ -479,6 +479,11 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
         self._ctfWatermark = 0
         self._pendingCtfIds = set()
         self._ctfIdByCoordId = {}
+        # The micrographs each of those inputs has (by name), to know once
+        # they are closed which picked micrographs can be extracted at all
+        self._ctfMicNames = set()
+        self._otherMicNames = set()
+        self._leftOutReported = False
 
     def stepsGeneratorStep(self) -> None:
         self._prepareStreamingGenerator()
@@ -719,6 +724,7 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
                     otherMicsSet, self._pendingOtherMicIds,
                 )
                 oMicDict = {mic.getMicName(): mic for mic in candidateOtherMics}
+                self.__dict__.setdefault('_otherMicNames', set()).update(oMicDict)
                 otherClosed = otherMicsSet.isStreamClosed()
             finally:
                 otherMicsSet.close()
@@ -751,6 +757,7 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
                     ctf.getMicrograph().getMicName(): ctf
                     for ctf in candidateCtfs
                 }
+                self.__dict__.setdefault('_ctfMicNames', set()).update(ctfDict)
                 ctfClosed = ctfSet.isStreamClosed()
             finally:
                 ctfSet.close()
@@ -774,15 +781,42 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
     def _areAllMicsProcessed(self):
         """
         This condition determines if the processing is complete when all the
-        micrographs associated with the input coordinates have been processed.
+        micrographs associated with the input coordinates that can be
+        extracted have been processed. Called once every input is closed: a
+        picked micrograph without a CTF (e.g. its estimation failed, or a
+        consensus left it out), or without its micrograph to extract from,
+        never comes, and waiting for it would keep the run going for ever.
         """
         coordSet = self._loadLogicalSet(self.inputCoordinates)
         try:
-            currentPicsMics = coordSet.getUniqueValues("_micName")
+            pickedMics = set(coordSet.getUniqueValues("_micName"))
         finally:
             coordSet.close()
 
-        return len(self.micDict) == len(currentPicsMics)
+        extractable = set(pickedMics)
+        if self._useCTF():
+            extractable &= getattr(self, '_ctfMicNames', set())
+        if self._micsOther():
+            extractable &= getattr(self, '_otherMicNames', set())
+        self._reportLeftOut(pickedMics - extractable)
+
+        return extractable.issubset(self.micDict)
+
+    def _reportLeftOut(self, leftOut):
+        """ Says once in the log which picked micrographs are not extracted,
+        and why. """
+        if not leftOut or getattr(self, '_leftOutReported', False):
+            return
+        self._leftOutReported = True
+        reasons = []
+        if self._useCTF():
+            reasons.append("CTF")
+        if self._micsOther():
+            reasons.append("micrograph to extract from")
+        names = sorted(leftOut)
+        shown = ", ".join(names[:20]) + (" and %d more" % (len(names) - 20) if len(names) > 20 else "")
+        self.info("%d micrograph(s) have coordinates but no %s: they are left out: %s"
+                  % (len(names), " nor ".join(reasons) or "input", shown))
 
     def _checkNewOutput(self):
         if getattr(self, 'finished', False):
