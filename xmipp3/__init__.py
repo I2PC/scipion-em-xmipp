@@ -89,7 +89,8 @@ class Plugin(pwem.Plugin):
 
     @classmethod
     def getEnviron(cls, xmippFirst=True):
-        """ Create the needed environment for Xmipp programs. """
+        """Create the needed environment for Xmipp programs."""
+
         environ = pwutils.Environ(os.environ)
         pos = pwutils.Environ.BEGIN if xmippFirst else pwutils.Environ.END
 
@@ -105,12 +106,26 @@ class Plugin(pwem.Plugin):
         environ.update({
             'PATH': getXmippPath('bin'),
             'LD_LIBRARY_PATH': getXmippPath('lib'),
-            'PYTHONPATH': getXmippPath('pylib')}, position=pos)
+            'PYTHONPATH': getXmippPath('pylib')
+        }, position=pos)
 
-        # Add libraries from Xmipp Conda environment (Python 3.11)
-        xmippEnv = cls.getVar('XMIPP3_ENV_HOME')
-        if xmippEnv:
-            environ.addLibrary(os.path.join(xmippEnv, 'lib'))
+        # Add libraries from Xmipp Conda environment
+        if cls.__check_INSTALL_CONDA_DEPENDENCIES():
+            condaPrefix = os.environ.get('CONDA_PREFIX')
+
+            if condaPrefix:
+                condaBase = os.path.dirname(os.path.dirname(condaPrefix))
+                xmippEnv = os.path.join(condaBase, 'envs', xmipp3_env_name)
+                xmippLib = os.path.join(xmippEnv, 'lib')
+
+                if os.path.isdir(xmippLib):
+                    environ.addLibrary(xmippLib)
+                else:
+                    print(
+                        f"WARNING: Xmipp Conda libraries not found: {xmippLib}")
+            else:
+                print("WARNING: CONDA_PREFIX is not defined. "
+                      "Cannot locate Xmipp Conda environment.")
 
         environ['XMIPP_HOME'] = getXmippPath()
 
