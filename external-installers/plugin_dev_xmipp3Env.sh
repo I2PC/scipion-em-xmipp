@@ -110,20 +110,18 @@ if [[ -d "$BUNDLE_DIR" ]]; then
     echo "Please remove or rename it before running this script." >&2
     exit 1
 fi
+
 echo "Cloning Xmipp bundle..."
+SCIPION_SOFTWARE=$("$SCIPION3_CMD" printenv | grep '^SCIPION_SOFTWARE=' | cut -d '"' -f 2)
+export SCIPION_SOFTWARE
 git clone --branch "$XMIPP_BRANCH" https://github.com/I2PC/xmipp3 "$BUNDLE_DIR"
 cd "$BUNDLE_DIR"
 echo "Running Xmipp installer with scipion variables..."
-(
-    set -a
-    eval "$("$SCIPION3_CMD" printenv | { grep -E '^XMIPP3_[A-Z0-9_]*=' || true; })"
-    set +a
-    ./xmipp
-)
+./xmipp
 
 # Clone Scipion Xmipp plugin
 
-cd src
+cd "$SCRIPT_DIR/$BUNDLE_DIR/src"
 echo "Cloning scipion-em-xmipp..."
 git clone --branch "$SCIPION_EM_XMIPP_BRANCH" \
     https://github.com/I2PC/scipion-em-xmipp.git
