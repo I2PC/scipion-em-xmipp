@@ -251,6 +251,8 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
     Improves class averages by using robust estimation. Different estimation
     techniques can be chosen, including a Gaussian Mixture Model (GMM) on
     the distances of each particle to a given reference (the class average).
+    When the input classes reference projection-aligned particles, the
+    weighted particle output retains their original projection alignment.
     """
 
     _label = "estimation_gmm"
@@ -625,7 +627,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         return weightsById, sorted(fittedClassIds)
 
     def createOutputStep(self):
-        """Create weighted 2D classes with robust and conventional representatives."""
+        """Publish the weighted particles and both sets of class averages."""
         weightColumns = self._getEstimatorWeightColumns()
         weightsById, fittedClassIds = self._readOutputWeights(weightColumns)
         weightAttributes = [WEIGHT_COLUMN_TO_ATTRIBUTE[col] for col in weightColumns]
@@ -690,10 +692,29 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             standardClasses.update(standardClass)
 
         outputParticles = self._createSetOfParticles()
-        outputParticles.copyInfo(inputClasses.getImages())
-        outputParticles.setAlignment2D()
-        for winner in winnersById.values():
-            outputParticles.append(winner)
+        sourceParticles = inputClasses.getImages()
+        outputParticles.copyInfo(sourceParticles)
+        if sourceParticles.hasAlignmentProj():
+            # Class members carry 2D transforms for averaging. Use the source
+            # particles for reconstruction and copy the winning class weights.
+            outputParticles.setAlignmentProj()
+            for particle in sourceParticles:
+                winner = winnersById.get(particle.getObjId(), None)
+                if winner is None:
+                    continue
+                if not particle.hasTransform():
+                    raise RuntimeError(
+                        f"Source particle itemId={particle.getObjId()} is missing "
+                        "its projection transform."
+                    )
+                weighted, _ = self._getParticleWithWeight(
+                    weightsById, weightAttributes, winner.getClassId(), particle
+                )
+                outputParticles.append(weighted)
+        else:
+            outputParticles.setAlignment2D()
+            for winner in winnersById.values():
+                outputParticles.append(winner)
 
         robustClasses.write()
         standardClasses.write()
