@@ -54,11 +54,25 @@ _CONE_GEOMETRY_LABELS = (md.MDL_ANGLE_PSI, md.MDL_SHIFT_X, md.MDL_SHIFT_Y, md.MD
 class GroupingModes(IntEnum):
     NEAREST = 0
     THRESHOLD = 1
+    MIN_THRESHOLD = 2
+
+    @property
+    def cli_flag(self) -> str:
+        """String representation used for CLI flags"""
+        return {
+            GroupingModes.NEAREST: "nearest",
+            GroupingModes.THRESHOLD: "threshold",
+            GroupingModes.MIN_THRESHOLD: "min-threshold",
+        }[self]
 
     @property
     def label(self) -> str:
-        """String representation used for CLI flags and protocol form choices"""
-        return self.name.lower()
+        """String representation used for protocol form choices"""
+        return {
+            GroupingModes.NEAREST: "Nearest",
+            GroupingModes.THRESHOLD: "Threshold",
+            GroupingModes.MIN_THRESHOLD: "Minimum covering radius",
+        }[self]
 
 
 class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
@@ -107,13 +121,16 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
             choices=[mode.label for mode in GroupingModes],
             help=(
                 "Grouping mode used for clustering particles with similar viewing "
-                "directions. 'nearest' means each particle is assigned to the group "
+                f"directions. '{GroupingModes.NEAREST.label}' means each particle is assigned to the group "
                 "whose center is closest to the particle's viewing direction. "
-                "'threshold' means a particle gets assigned to every group where "
+                f"'{GroupingModes.THRESHOLD.label}' means a particle gets assigned to every group where "
                 "the angular distance between its own viewing direction and the "
                 "group's center is less than or equal to a given threshold, chosen "
                 "with the 'Angular threshold' parameter. A particle can appear "
-                "in multiple classes, each with its own 2D alignment."
+                "in multiple classes, each with its own 2D alignment. "
+                f"'{GroupingModes.MIN_THRESHOLD.label}' automatically determines the minimum angular radius "
+                "that covers every particle, and then groups particles in the same way as "
+                f"{GroupingModes.THRESHOLD.label}, so a particle can still be assigned to multiple groups."
             ),
             label="Grouping Mode",
         )
@@ -232,7 +249,7 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
             "--out-reference-md",
             self._getGroupingReferenceMetadataPath(),
             "--grouping-mode",
-            groupingMode.label,
+            groupingMode.cli_flag,
         ]
 
         if groupingMode == GroupingModes.THRESHOLD:
