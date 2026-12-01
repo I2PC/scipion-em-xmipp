@@ -40,6 +40,9 @@ from pwem.objects import (
     Transform,
 )
 
+from pwem.protocols import EMProtocol
+from pyworkflow.object import Pointer
+
 from xmipp3.convert import rowToAlignment, writeSetOfParticles
 from xmipp3.protocols.protocol_average_estimation_gmm import (
     XmippProtAverageEstimationGmm,
@@ -91,7 +94,9 @@ class TestAverageEstimationGmm(TestCase):
 
             classes = SetOfClasses2D(filename=str(root / "input_classes.sqlite"))
             cleanup.callback(classes.close)
-            classes.setImages(particles)
+            source = EMProtocol()
+            source._defineOutputs(outputParticles=particles)
+            classes.setImages(Pointer(source, extended="outputParticles"))
             for class_id in (2, 5, 9):
                 input_class = Class2D(objId=class_id)
                 input_class.copyInfo(particles)
@@ -104,7 +109,9 @@ class TestAverageEstimationGmm(TestCase):
                     input_class.append(member)
                     classes.update(input_class)
             classes.write()
-            protocol.inputClasses.set(classes)
+            source._defineOutputs(outputClasses=classes)
+            protocol.inputClasses.set(source)
+            protocol.inputClasses.setExtended("outputClasses")
 
             # Model the metadata after CTF correction and applying the alignment.
             # It points to the temporary stack and has a zero residual transform.
@@ -182,12 +189,15 @@ class TestAverageEstimationWithProjectionAlignment(TestCase):
         self.addCleanup(tmpdir.cleanup)
         self.root = Path(tmpdir.name)
         self.particles = self._createParticles()
+        self.source = EMProtocol()
+        self.source._defineOutputs(outputParticles=self.particles)
         self.classes = self._createClasses()
+        self.source._defineOutputs(outputClasses=self.classes)
 
     def _createClasses(self):
         classes = SetOfClasses2D(filename=str(self.root / "input_classes.sqlite"))
         self.addCleanup(classes.close)
-        classes.setImages(self.particles)
+        classes.setImages(Pointer(self.source, extended="outputParticles"))
         for classId, itemIds in ((1, (42, 59)), (3, (42,))):
             inputClass = Class2D(objId=classId)
             inputClass.copyInfo(self.particles)
@@ -251,6 +261,88 @@ class TestAverageEstimationWithProjectionAlignment(TestCase):
             rowToAlignment(row, ALIGN_PROJ).getMatrix(), PROJECTION_MATRIX, atol=1e-12
         )
 
+    def test_invalid_images_are_reported_and_kept_with_zero_weight(self):
+        averaging = self._prepareAveraging()
+        stack = self.particles[42].getFileName()
+        images = np.zeros((2, 8, 8), dtype=np.float32)
+        images[0, 0, 0] = np.nan
+        mrcfile.write(stack, images, overwrite=True)
+        averaging.convertInputStep()
+        averaging.correctCtf.set(False)
+
+        def applyAlignment(inputMetadataPath, outputParticlesPath, outputMetadataPath):
+            rows = md.MetaData(inputMetadataPath)
+            self.assertEqual(rows.getColumnValues(md.MDL_ITEM_ID), [42, 42])
+            aligned = np.zeros((2, 8, 8), dtype=np.float32)
+            aligned[0, 0, 0] = -1e20
+            mrcfile.write(outputParticlesPath, aligned)
+            for rowId in rows:
+                index = 1 if rows.getValue(md.MDL_REF, rowId) == 1 else 2
+                rows.setValue(md.MDL_IMAGE, f"{index}@{outputParticlesPath}", rowId)
+            rows.write(outputMetadataPath)
+
+        # A class-specific invalid value can also arise after alignment.
+        with patch.object(averaging, "_applyAlignment", side_effect=applyAlignment):
+            averaging.preprocessStep()
+        valid = md.MetaData(averaging._getPreprocessedMetadataPath())
+        self.assertEqual(valid.getColumnValues(md.MDL_REF), [3])
+        Path(averaging._getOutputStarPath()).write_text(
+            "data_\n\nloop_\n_itemId\n_ref\n_wRobust\n_wRobustStd\n_wRobustGmm\n"
+            "42 3 -0.5 0 0\n"
+        )
+        with patch.object(averaging, "_defineSourceRelation"), patch.object(
+            averaging, "warning"
+        ) as warning:
+            averaging.createOutputStep()
+        self.assertIn("Excluded 2 particle image(s)", warning.call_args.args[0])
+        self.assertIn("Classes: 1 (2)", warning.call_args.args[0])
+        report = {
+            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(md.MDL_COMMENT)
+            for row in md.iterRows(averaging._getExtraPath("excluded_images.xmd"))
+        }
+        self.assertEqual(report, {(42, 1): "contains extreme value", (59, 1): "contains NaN"})
+
+        for classes in (averaging.outputClasses_robust, averaging.outputClasses_standard):
+            self.addCleanup(classes.close)
+            self.assertTrue(classes[1]._xmippAllImagesExcluded.get())
+            self.assertFalse(classes[3]._xmippAllImagesExcluded.get())
+            with mrcfile.open(classes[1].getRepresentative().getFileName()) as blank:
+                np.testing.assert_array_equal(blank.data, 0)
+            self.assertEqual(classes[3].getRepresentative().getIndex(), 1)
+            self.assertExcluded(classes[1][42], "contains extreme value")
+            self.assertExcluded(classes[1][59], "contains NaN")
+        weighted = averaging.outputParticles
+        self.addCleanup(weighted.close)
+        self.assertExcluded(weighted[59], "contains NaN")
+        self.assertFalse(weighted[42]._xmippExcluded.get())
+        self.assertEqual(weighted[42].getClassId(), 3)
+
+    def test_all_invalid_images_skip_preprocessing_and_estimation(self):
+        averaging = self._prepareAveraging()
+        stack = self.particles[42].getFileName()
+        mrcfile.write(stack, np.full((2, 8, 8), -1e20, dtype=np.float32), overwrite=True)
+        averaging.convertInputStep()
+
+        with patch.object(averaging, "runJob") as runJob:
+            averaging.preprocessStep()
+            averaging.averageEstimationStep()
+        runJob.assert_not_called()
+        with patch.object(averaging, "_defineSourceRelation"), patch.object(averaging, "warning"):
+            averaging.createOutputStep()
+
+        for _, output in averaging.iterOutputAttributes():
+            self.addCleanup(output.close)
+        for particle in averaging.outputParticles:
+            self.assertExcluded(particle, "contains extreme value")
+        self.assertEqual(averaging.outputParticles.getIdSet(), {42, 59})
+
+    def assertExcluded(self, particle, reason):
+        self.assertTrue(particle._xmippExcluded.get())
+        self.assertEqual(particle._xmippExclusionReason.get(), reason)
+        self.assertEqual(particle._xmippRobustWeight.get(), 0)
+        self.assertEqual(particle._xmippRobustWeightStandardized.get(), 0)
+        self.assertEqual(particle._xmippRobustWeightGmm.get(), 0)
+
     def _createParticles(self):
         stack = str(self.root / "original.mrcs")
         mrcfile.write(stack, np.zeros((2, 8, 8), dtype=np.float32))
@@ -276,7 +368,8 @@ class TestAverageEstimationWithProjectionAlignment(TestCase):
         averaging = XmippProtAverageEstimationGmm()
         averaging.setWorkingDir(str(self.root / "averaging"))
         averaging.makeWorkingDir()
-        averaging.inputClasses.set(self.classes)
+        averaging.inputClasses.set(self.source)
+        averaging.inputClasses.setExtended("outputClasses")
         return averaging
 
     def _openSet(self, setType, filename):
