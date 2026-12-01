@@ -10,7 +10,7 @@ from pwem.objects import CTFModel, Particle, SetOfClasses2D, SetOfParticles, Tra
 
 from pwem.protocols import EMProtocol
 
-from xmipp3.protocols.protocol_cone_averaging import GroupingModes, XmippProtConeGrouping
+from xmipp3.protocols.protocol_cone_grouping import GroupingModes, XmippProtConeGrouping
 
 
 PROJECTION_MATRIX = np.array(
@@ -80,6 +80,21 @@ class TestConeGrouping(TestCase):
                 self.assertEqual(member.getLocation(), self.particles[42].getLocation())
                 self.assertEqual(member.getCTF().getDefocus(), DEFOCUS)
                 self.assertAlmostEqual(member.getCTF().getPhaseShift(), PHASE_SHIFT)
+
+    def test_class_creation_rejects_missing_particle_membership(self):
+        groupedPath = Path(self.grouping._getGroupingOutputStarPath())
+        groupedPath.write_text(
+            "data_\n\nloop_\n_itemId\n_cone_group\n_anglePsi\n_shiftX\n_shiftY\n_flip\n"
+            "42 1 90 2.5 -1.25 0\n"
+        )
+
+        with patch.object(self.grouping, "_createSetOfClasses2D") as createClasses:
+            with self.assertRaisesRegex(RuntimeError, "no membership for input itemId=59"):
+                self.grouping.createOutputStep(
+                    self.grouping.inputParticles.getUniqueId(),
+                    self.grouping._getGroupingArgs(),
+                )
+        createClasses.assert_not_called()
 
     def test_mode_change_invalidates_grouping_and_class_creation(self):
         self.grouping._insertAllSteps()
