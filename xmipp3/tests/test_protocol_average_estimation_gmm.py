@@ -39,7 +39,6 @@ from pwem.objects import (
     SetOfParticles,
     Transform,
 )
-
 from pwem.protocols import EMProtocol
 from pyworkflow.object import Pointer
 
@@ -47,7 +46,6 @@ from xmipp3.convert import rowToAlignment, writeSetOfParticles
 from xmipp3.protocols.protocol_average_estimation_gmm import (
     XmippProtAverageEstimationGmm,
 )
-
 
 PROJECTION_MATRIX = np.array(
     [[0, 0, 1, 1.5], [0, 1, 0, -2.5], [-1, 0, 0, 3.5], [0, 0, 0, 1]]
@@ -259,6 +257,40 @@ class TestAverageEstimationWithProjectionAlignment(TestCase):
         self.assertEqual(row.getValue(md.MDL_ITEM_ID), 42)
         np.testing.assert_allclose(
             rowToAlignment(row, ALIGN_PROJ).getMatrix(), PROJECTION_MATRIX, atol=1e-12
+        )
+
+    def test_ctf_correction_reuses_images_and_preserves_membership_alignment(self):
+        averaging = self._prepareAveraging()
+        averaging.convertInputStep()
+        memberships = md.MetaData(averaging._getInputParticlesPath())
+        first = md.getFirstRow(memberships).clone()
+        first.setValue(md.MDL_REF, 5)
+        first.setValue(md.MDL_CTF_DEFOCUSU, first.getValue(md.MDL_CTF_DEFOCUSU) + 100)
+        first.addToMd(memberships)
+
+        def correctCtf(inputMetadataPath, outputParticlesPath, outputMetadataPath):
+            uniqueImages = md.MetaData(inputMetadataPath)
+            self.assertEqual(uniqueImages.size(), 3)
+            corrected = md.MetaData()
+            rows = [row.clone() for row in md.iterRows(uniqueImages)]
+            for row in reversed(rows):
+                row.removeLabel(md.MDL_CTF_DEFOCUSU)
+                correctionId = row.getValue(md.MDL_ITEM_ID)
+                row.setValue(md.MDL_IMAGE, f"{correctionId}@{outputParticlesPath}")
+                row.addToMd(corrected)
+            corrected.write(outputMetadataPath)
+
+        with patch.object(averaging, "_correctCtf", side_effect=correctCtf) as correct:
+            alignmentInputs = md.MetaData(averaging._correctMembershipCtf(memberships))
+        correct.assert_called_once()
+
+        for label in (md.MDL_ITEM_ID, md.MDL_REF, md.MDL_ANGLE_PSI,
+                      md.MDL_SHIFT_X, md.MDL_SHIFT_Y, md.MDL_FLIP):
+            self.assertEqual(alignmentInputs.getColumnValues(label), memberships.getColumnValues(label))
+        self.assertFalse(alignmentInputs.containsLabel(md.MDL_CTF_DEFOCUSU))
+        self.assertEqual(
+            [location.split("@")[0] for location in alignmentInputs.getColumnValues(md.MDL_IMAGE)],
+            ["1", "2", "1", "3"],
         )
 
     def test_invalid_images_are_reported_and_kept_with_zero_weight(self):
