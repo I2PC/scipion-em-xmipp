@@ -283,12 +283,18 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
     def createOutputStep(self, _inputId, _groupingArgs):
         coneGeometryByParticle = self._readMemberships()
         inputParticles = self.inputParticles.get()
+        missingIds = inputParticles.getIdSet() - coneGeometryByParticle.keys()
+        if missingIds:
+            raise RuntimeError(
+                f"Cone grouping output has no membership for input itemId={min(missingIds)}."
+            )
+
         outputClasses = self._createSetOfClasses2D(self.inputParticles)
         classesByGroup = {}
         geometryRow = md.Row()
 
         for particle in inputParticles:
-            coneGeometryInfo = coneGeometryByParticle.pop(particle.getObjId(), {})
+            coneGeometryInfo = coneGeometryByParticle.pop(particle.getObjId())
             for groupId, geometry in coneGeometryInfo.items():
                 if groupId not in classesByGroup:
                     cone = Class2D(objId=groupId)
