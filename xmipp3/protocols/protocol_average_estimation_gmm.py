@@ -25,17 +25,20 @@
 # ******************************************************************************
 from __future__ import annotations
 
+from collections import Counter
 from enum import IntEnum
 from pathlib import Path
 from shlex import join
 
+import numpy as np
 import pwem.emlib.metadata as md
+from pwem.emlib import Image
 from pwem.constants import ALIGN_2D
 from pwem.objects import Class2D, Particle, SetOfClasses2D, SetOfParticles
 from pwem.protocols import ProtClassify2D
 from pyworkflow import VERSION_3_0
 from pyworkflow.constants import BETA
-from pyworkflow.object import Float
+from pyworkflow.object import Boolean, Float, String
 from pyworkflow.protocol import LEVEL_ADVANCED
 from pyworkflow.protocol.params import (
     GPU_LIST,
@@ -68,6 +71,7 @@ class EstimatorType(IntEnum):
 ROBUST_WEIGHT_COL = "wRobust"
 STD_ROBUST_WEIGHT_COL = "wRobustStd"
 GMM_WEIGHT_COL = "wRobustGmm"
+MAX_ABS_PIXEL = 1e6
 
 # Map every xmipp column to the name this protocol should assign to it
 WEIGHT_COLUMN_TO_ATTRIBUTE = {
@@ -253,6 +257,8 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
     the distances of each particle to a given reference (the class average).
     When the input classes reference projection-aligned particles, the
     weighted particle output retains their original projection alignment.
+    Images with NaN, infinite pixels, or absolute pixel values above 1e6
+    are excluded from averages and kept in the outputs with zero weights.
     """
 
     _label = "estimation_gmm"
@@ -524,6 +530,59 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             outputMdPath=self._getInputParticlesPath(),
         )
 
+    def _getExclusionsPath(self):
+        return self._getExtraPath("excluded_images.xmd")
+
+    def _filterImages(self, inputPath, exclusions):
+        filtered = md.MetaData()
+        image = Image()
+        reasonsByLocation = {}
+        for row in md.iterRows(inputPath):
+            location = row.getValue(md.MDL_IMAGE)
+            if location not in reasonsByLocation:
+                image.read(location)
+                pixels = image.getData()
+                reason = ""
+                if np.isnan(pixels).any():
+                    reason = "contains NaN"
+                elif np.isinf(pixels).any():
+                    reason = "contains infinity"
+                elif pixels.min() < -MAX_ABS_PIXEL or pixels.max() > MAX_ABS_PIXEL:
+                    reason = "contains extreme value"
+                reasonsByLocation[location] = reason
+
+            reason = reasonsByLocation[location]
+            if reason:
+                excluded = md.Row()
+                excluded.setValue(md.MDL_ITEM_ID, row.getValue(md.MDL_ITEM_ID))
+                excluded.setValue(md.MDL_REF, row.getValue(md.MDL_REF))
+                excluded.setValue(md.MDL_COMMENT, reason)
+                excluded.addToMd(exclusions)
+            else:
+                row.addToMd(filtered)
+        return filtered
+
+    def _readExclusions(self):
+        path = self._getExclusionsPath()
+        if not Path(path).exists():
+            return {}
+        return {
+            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(md.MDL_COMMENT)
+            for row in md.iterRows(path)
+        }
+
+    def _warnExclusions(self, exclusions):
+        if exclusions:
+            counts = Counter(classId for _, classId in exclusions)
+            classes = ", ".join(
+                f"{classId} ({counts[classId]})" for classId in sorted(counts)
+            )
+            count = len({itemId for itemId, _ in exclusions})
+            self.warning(
+                f"Excluded {count} particle image(s) from averaging. Classes: {classes}. "
+                f"See {Path(self._getExclusionsPath()).name}."
+            )
+
     def preprocessStep(self):
         """
         Preprocess all selected particles before average estimation.
@@ -531,23 +590,39 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         The particles are optionally CTF-corrected, collected into a single
         image stack, and transformed according to their stored 2D alignments.
         """
-        alignmentInputPath = self._getInputParticlesPath()
+        exclusions = md.MetaData()
+        preprocessedPath = self._getPreprocessedMetadataPath()
+        exclusionsPath = self._getExclusionsPath()
+        Path(preprocessedPath).unlink(missing_ok=True)
+        Path(exclusionsPath).unlink(missing_ok=True)
 
-        if self.correctCtf.get():
-            correctedMetadataPath = self._getTmpPath("corrected.xmd")
-            self._correctCtf(
+        valid = self._filterImages(self._getInputParticlesPath(), exclusions)
+        if valid.size():
+            alignmentInputPath = self._getTmpPath("validParticles.xmd")
+            valid.write(alignmentInputPath)
+            if self.correctCtf.get():
+                correctedMetadataPath = self._getTmpPath("corrected.xmd")
+                self._correctCtf(
+                    inputMetadataPath=alignmentInputPath,
+                    outputMetadataPath=correctedMetadataPath,
+                    outputParticlesPath=self._getTmpPath("corrected.mrcs"),
+                )
+                alignmentInputPath = correctedMetadataPath
+
+            self._applyAlignment(
                 inputMetadataPath=alignmentInputPath,
-                outputMetadataPath=correctedMetadataPath,
-                outputParticlesPath=self._getTmpPath("corrected.mrcs"),
+                outputMetadataPath=preprocessedPath,
+                outputParticlesPath=self._getPreprocessedParticlesPath(),
             )
-            alignmentInputPath = correctedMetadataPath
+            # Preprocessing can introduce invalid pixels in individual memberships.
+            valid = self._filterImages(preprocessedPath, exclusions)
+            if valid.size():
+                valid.write(preprocessedPath)
+            else:
+                Path(preprocessedPath).unlink()
 
-        # Apply alignment to all images in the extracted stack
-        self._applyAlignment(
-            inputMetadataPath=alignmentInputPath,
-            outputMetadataPath=self._getPreprocessedMetadataPath(),
-            outputParticlesPath=self._getPreprocessedParticlesPath(),
-        )
+        if exclusions.size():
+            exclusions.write(exclusionsPath)
 
     def averageEstimationStep(self):
         """
@@ -557,6 +632,9 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         by class and writes particle weights together with the resulting class
         average stacks.
         """
+        Path(self._getOutputStarPath()).unlink(missing_ok=True)
+        if not Path(self._getPreprocessedMetadataPath()).exists():
+            return
         env = self.getCondaEnv()
         use_gpu = self.usesGpu()
         device = "cuda" if use_gpu else "cpu"
@@ -629,7 +707,11 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
     def createOutputStep(self):
         """Publish the weighted particles and both sets of class averages."""
         weightColumns = self._getEstimatorWeightColumns()
-        weightsById, fittedClassIds = self._readOutputWeights(weightColumns)
+        exclusions = self._readExclusions()
+        weightsById, fittedClassIds = {}, []
+        if Path(self._getOutputStarPath()).exists():
+            weightsById, fittedClassIds = self._readOutputWeights(weightColumns)
+        weightsById.update(dict.fromkeys(exclusions, (0.0,) * len(weightColumns)))
         weightAttributes = [WEIGHT_COLUMN_TO_ATTRIBUTE[col] for col in weightColumns]
         primaryColumn = (
             GMM_WEIGHT_COL if GMM_WEIGHT_COL in weightColumns else ROBUST_WEIGHT_COL
@@ -644,6 +726,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
 
         inputClasses = self.inputClasses.get()
         imagesPointer = inputClasses.getImagesPointer()
+        sourceParticles = inputClasses.getImages()
         robustClasses = self._createSetOfClasses2D(imagesPointer, suffix="_robust")
         standardClasses = self._createSetOfClasses2D(imagesPointer, suffix="_standard")
         winnersById = {}
@@ -652,12 +735,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             classId = inputClass.getObjId()
             if classId not in selectedIds or inputClass.getSize() == 0:
                 continue
-            if classId not in classIndex:
-                raise RuntimeError(
-                    f"No fitted particles were found for classId={classId}."
-                )
-
-            stackIndex = classIndex[classId]
+            stackIndex = classIndex.get(classId)
             robustClass = self._addOutputClass(
                 robustClasses, inputClass, stackIndex, self._getCorrectedAveragesPath()
             )
@@ -668,7 +746,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             for particle in inputClass:
                 itemId = particle.getObjId()
                 weighted, weights = self._getParticleWithWeight(
-                    weightsById, weightAttributes, classId, particle
+                    weightsById, weightAttributes, exclusions, classId, particle
                 )
 
                 robustClass.append(weighted)
@@ -681,18 +759,23 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
                     winnerClassId = winner.getClassId()
                     winnerWeight = weightsById[itemId, winnerClassId][primaryIndex]
 
-                    # Save this class assignment if it has better weight than the previous winner
-                    # Favor lower classIds
-                    if (weights[primaryIndex], -classId) > (
+                    # Prefer eligible memberships, then higher weight and lower class ID.
+                    score = (
+                        not weighted._xmippExcluded.get(),
+                        weights[primaryIndex],
+                        -classId,
+                    )
+                    winnerScore = (
+                        not winner._xmippExcluded.get(),
                         winnerWeight,
                         -winnerClassId,
-                    ):
+                    )
+                    if score > winnerScore:
                         winnersById[itemId] = weighted
             robustClasses.update(robustClass)
             standardClasses.update(standardClass)
 
         outputParticles = self._createSetOfParticles()
-        sourceParticles = inputClasses.getImages()
         outputParticles.copyInfo(sourceParticles)
         if sourceParticles.hasAlignmentProj():
             # Class members carry 2D transforms for averaging. Use the source
@@ -708,7 +791,11 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
                         "its projection transform."
                     )
                 weighted, _ = self._getParticleWithWeight(
-                    weightsById, weightAttributes, winner.getClassId(), particle
+                    weightsById,
+                    weightAttributes,
+                    exclusions,
+                    winner.getClassId(),
+                    particle,
                 )
                 outputParticles.append(weighted)
         else:
@@ -716,6 +803,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             for winner in winnersById.values():
                 outputParticles.append(winner)
 
+        self._warnExclusions(exclusions)
         robustClasses.write()
         standardClasses.write()
         outputParticles.write()
@@ -733,6 +821,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         self,
         weightsById: dict[tuple[int, int], tuple[float, ...]],
         weightAttributes: list[str],
+        exclusions: dict,
         classId: int,
         particle: Particle,
     ) -> tuple[Particle, tuple[float, ...]]:
@@ -746,6 +835,9 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
 
         weighted = particle.clone()
         weighted.setClassId(classId)
+        reason = exclusions.get((itemId, classId), "")
+        weighted._xmippExcluded = Boolean(bool(reason))
+        weighted._xmippExclusionReason = String(reason)
         for attribute, weight in zip(weightAttributes, weights):
             setattr(weighted, attribute, Float(weight))
         return weighted, weights
@@ -754,11 +846,22 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         self,
         outputClasses: SetOfClasses2D,
         inputClass: Class2D,
-        stackIndex: int,
+        stackIndex: int | None,
         averagesPath: str | Path,
     ) -> Class2D:
         outputClass = Class2D(objId=inputClass.getObjId())
         outputClass.copyInfo(inputClass)
+
+        outputClass._xmippAllImagesExcluded = Boolean(stackIndex is None)
+        if stackIndex is None:
+            # All classes in a Scipion set must share the representative schema.
+            averagesPath = Path(self._getExtraPath("empty_class.mrc"))
+            if not averagesPath.exists():
+                width, height, _ = inputClass.getDim()
+                blank = Image()
+                blank.setData(np.zeros((height, width), dtype=np.float32))
+                blank.write(str(averagesPath))
+            stackIndex = 1
 
         representative = Particle()
         representative.setLocation(stackIndex, str(averagesPath))
