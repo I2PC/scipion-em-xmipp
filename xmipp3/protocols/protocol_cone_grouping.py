@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from enum import IntEnum
 from math import isfinite
+from pathlib import Path
 from shlex import join
 
 import pwem.emlib.metadata as md
@@ -202,9 +203,11 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
 
     # --------------------------- INSERT steps functions -----------------------
     def _insertAllSteps(self):
-        self._insertFunctionStep("convertInputStep")
-        self._insertFunctionStep("groupIntoConesStep")
-        self._insertFunctionStep("createOutputStep")
+        inputId = self.inputParticles.getUniqueId()
+        groupingArgs = self._getGroupingArgs()
+        self._insertFunctionStep("convertInputStep", inputId)
+        self._insertFunctionStep("groupIntoConesStep", inputId, groupingArgs)
+        self._insertFunctionStep("createOutputStep", inputId, groupingArgs)
 
     # --------------------------- UTILS functions -----------------------------
     def _getGroupByColumn(self):
@@ -222,15 +225,7 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
     def _getGroupingMode(self):
         return GroupingModes(self.groupingMode.get())
 
-    # --------------------------- STEPS functions --------------------------
-    def convertInputStep(self):
-        writeSetOfParticles(
-            imgSet=self.inputParticles.get(),
-            filename=self._getInputMdPath(),
-        )
-
-    def groupIntoConesStep(self):
-        env = self.getCondaEnv()
+    def _getGroupingArgs(self):
         groupingMode = self._getGroupingMode()
 
         groupingArgs = [
@@ -265,9 +260,27 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
         if self.deduplicateReferences.get():
             groupingArgs.append("--deduplicate-references")
 
-        self.runJob("xmipp_cone_grouping", join(groupingArgs), env=env, numberOfMpi=1)
+        return groupingArgs
 
-    def createOutputStep(self):
+    # --------------------------- STEPS functions --------------------------
+    def convertInputStep(self, _inputId):
+        inputPath = self._getInputMdPath()
+        writeSetOfParticles(imgSet=self.inputParticles.get(), filename=inputPath)
+        return inputPath
+
+    def groupIntoConesStep(self, _inputId, groupingArgs):
+        outputPaths = (
+            self._getGroupingOutputStarPath(),
+            self._getGroupingReferenceMetadataPath(),
+        )
+        env = self.getCondaEnv()
+        for path in outputPaths:
+            Path(path).unlink(missing_ok=True)
+
+        self.runJob("xmipp_cone_grouping", join(groupingArgs), env=env, numberOfMpi=1)
+        return outputPaths
+
+    def createOutputStep(self, _inputId, _groupingArgs):
         coneGeometryByParticle = self._readMemberships()
         inputParticles = self.inputParticles.get()
         outputClasses = self._createSetOfClasses2D(self.inputParticles)
@@ -304,6 +317,7 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
         outputClasses.write()
         self._defineOutputs(outputClasses=outputClasses)
         self._defineSourceRelation(self.inputParticles, outputClasses)
+        return outputClasses.getFileName()
 
     def _readMemberships(self):
         """Index cone-specific 2D geometry by particle and group ID."""
