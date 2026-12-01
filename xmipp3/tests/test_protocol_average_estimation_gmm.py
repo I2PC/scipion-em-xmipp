@@ -29,7 +29,8 @@ from unittest.mock import patch
 
 import mrcfile
 import numpy as np
-from pwem.constants import ALIGN_2D
+import pwem.emlib.metadata as md
+from pwem.constants import ALIGN_2D, ALIGN_PROJ
 from pwem.objects import (
     Class2D,
     CTFModel,
@@ -39,9 +40,21 @@ from pwem.objects import (
     Transform,
 )
 
+from xmipp3.convert import rowToAlignment, writeSetOfParticles
 from xmipp3.protocols.protocol_average_estimation_gmm import (
     XmippProtAverageEstimationGmm,
 )
+
+
+PROJECTION_MATRIX = np.array(
+    [[0, 0, 1, 1.5], [0, 1, 0, -2.5], [-1, 0, 0, 3.5], [0, 0, 0, 1]]
+)
+CLASS_MATRICES = {
+    1: [[0, 1, 0, 2.5], [-1, 0, 0, -1.25], [0, 0, 1, 0], [0, 0, 0, 1]],
+    3: [[0, 1, 0, -2], [1, 0, 0, 3], [0, 0, -1, 0], [0, 0, 0, 1]],
+}
+DEFOCUS = (15000.0, 13500.0, 23.0)
+PHASE_SHIFT = 0.25
 
 
 class TestAverageEstimationGmm(TestCase):
@@ -161,3 +174,113 @@ class TestAverageEstimationGmm(TestCase):
             robust, standardized = weights[2]
             self.assertAlmostEqual(winner._xmippRobustWeight.get(), robust)
             self.assertAlmostEqual(winner._xmippRobustWeightStandardized.get(), standardized)
+
+
+class TestAverageEstimationWithProjectionAlignment(TestCase):
+    def setUp(self):
+        tmpdir = TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.root = Path(tmpdir.name)
+        self.particles = self._createParticles()
+        self.classes = self._createClasses()
+
+    def _createClasses(self):
+        classes = SetOfClasses2D(filename=str(self.root / "input_classes.sqlite"))
+        self.addCleanup(classes.close)
+        classes.setImages(self.particles)
+        for classId, itemIds in ((1, (42, 59)), (3, (42,))):
+            inputClass = Class2D(objId=classId)
+            inputClass.copyInfo(self.particles)
+            inputClass.setAlignment2D()
+            inputClass.setRepresentative(None)
+            classes.append(inputClass)
+            for itemId in itemIds:
+                member = self.particles[itemId].clone()
+                member.setClassId(classId)
+                member.setTransform(Transform(matrix=np.array(CLASS_MATRICES[classId], dtype=float)))
+                inputClass.append(member)
+            classes.update(inputClass)
+        classes.write()
+        return classes
+
+    def test_high_weight_subset_keeps_projection_alignment_for_reconstruction(self):
+        averaging = self._prepareAveraging()
+        # Class 3 wins on GMM weight even though class 1 has the higher raw weight.
+        Path(averaging._getOutputStarPath()).write_text(
+            "data_\n\nloop_\n_itemId\n_ref\n_wRobust\n_wRobustStd\n_wRobustGmm\n"
+            "42 1 0.8 0.75 0.3\n42 3 0.6 0.5 0.9\n59 1 0.5 -0.75 0.2\n"
+        )
+        with patch.object(averaging, "_defineSourceRelation"):
+            averaging.createOutputStep()
+
+        for classes in (averaging.outputClasses_robust, averaging.outputClasses_standard):
+            self.addCleanup(classes.close)
+            outputClass = classes[3]
+            self.assertTrue(outputClass.hasAlignment2D())
+            np.testing.assert_allclose(
+                outputClass[42].getTransform().getMatrix(), CLASS_MATRICES[3], atol=1e-12
+            )
+
+        averaging.outputParticles.close()
+        weighted = self._openSet(SetOfParticles, averaging.outputParticles.getFileName())
+        self.assertTrue(weighted.hasAlignmentProj())
+        self.assertEqual(weighted.getIdSet(), {42, 59})
+        winner = weighted[42]
+        self.assertEqual(winner.getClassId(), 3)
+        self.assertEqual(winner.getLocation(), self.particles[42].getLocation())
+        self.assertEqual(winner.getCTF().getDefocus(), DEFOCUS)
+        self.assertAlmostEqual(winner._xmippRobustWeight.get(), 0.6)
+        self.assertAlmostEqual(winner._xmippRobustWeightStandardized.get(), 0.5)
+        self.assertAlmostEqual(winner._xmippRobustWeightGmm.get(), 0.9)
+        np.testing.assert_array_equal(winner.getTransform().getMatrix(), PROJECTION_MATRIX)
+
+        subset = SetOfParticles(filename=str(self.root / "high_weights.sqlite"))
+        self.addCleanup(subset.close)
+        subset.copyInfo(weighted)
+        subset.copyItems(
+            weighted, itemSelectedCallback=lambda p: p._xmippRobustWeightGmm.get() > 0.5
+        )
+        reconstructionInput = str(self.root / "reconstruction.xmd")
+        writeSetOfParticles(subset, reconstructionInput)
+
+        metadata = md.MetaData(reconstructionInput)
+        self.assertEqual(metadata.size(), 1)
+        row = md.getFirstRow(metadata)
+        self.assertEqual(row.getValue(md.MDL_ITEM_ID), 42)
+        np.testing.assert_allclose(
+            rowToAlignment(row, ALIGN_PROJ).getMatrix(), PROJECTION_MATRIX, atol=1e-12
+        )
+
+    def _createParticles(self):
+        stack = str(self.root / "original.mrcs")
+        mrcfile.write(stack, np.zeros((2, 8, 8), dtype=np.float32))
+        particles = SetOfParticles(filename=str(self.root / "input.sqlite"))
+        self.addCleanup(particles.close)
+        particles.setSamplingRate(1.5)
+        particles.setAlignmentProj()
+        particles.setHasCTF(True)
+        ctf = CTFModel()
+        ctf.setStandardDefocus(*DEFOCUS)
+        ctf.setResolution(4.0)
+        ctf.setFitQuality(0.8)
+        ctf.setPhaseShift(PHASE_SHIFT)
+        for itemId, index in ((42, 2), (59, 1)):
+            particle = Particle(objId=itemId, location=(index, stack))
+            particle.setTransform(Transform(matrix=PROJECTION_MATRIX.copy()))
+            particle.setCTF(ctf.clone())
+            particles.append(particle)
+        particles.write()
+        return particles
+
+    def _prepareAveraging(self):
+        averaging = XmippProtAverageEstimationGmm()
+        averaging.setWorkingDir(str(self.root / "averaging"))
+        averaging.makeWorkingDir()
+        averaging.inputClasses.set(self.classes)
+        return averaging
+
+    def _openSet(self, setType, filename):
+        imageSet = setType(filename=filename)
+        self.addCleanup(imageSet.close)
+        imageSet.loadAllProperties()
+        return imageSet
