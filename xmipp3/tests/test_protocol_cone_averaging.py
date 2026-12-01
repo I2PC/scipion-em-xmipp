@@ -1,4 +1,5 @@
 from pathlib import Path
+from shlex import split
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -35,6 +36,7 @@ class TestConeGrouping(TestCase):
         )
         source = EMProtocol()
         source._defineOutputs(outputParticles=self.particles)
+        source.setObjId(1)
         self.grouping.inputParticles.set(source)
         self.grouping.inputParticles.setExtended("outputParticles")
         # Particle 42 belongs to two cones with distinct alignments. Cone 2 is empty.
@@ -49,7 +51,10 @@ class TestConeGrouping(TestCase):
             "data_\n\nloop_\n_cone_group\n_n_particles\n1 2\n2 0\n3 1\n"
         )
         with patch.object(self.grouping, "_defineSourceRelation") as sourceRelation:
-            self.grouping.createOutputStep()
+            self.grouping.createOutputStep(
+                self.grouping.inputParticles.getUniqueId(),
+                self.grouping._getGroupingArgs(),
+            )
         self.sourceRelation = sourceRelation
         self.classes = self.grouping.outputClasses
         self.addCleanup(self.classes.close)
@@ -75,6 +80,50 @@ class TestConeGrouping(TestCase):
                 self.assertEqual(member.getLocation(), self.particles[42].getLocation())
                 self.assertEqual(member.getCTF().getDefocus(), DEFOCUS)
                 self.assertAlmostEqual(member.getCTF().getPhaseShift(), PHASE_SHIFT)
+
+    def test_mode_change_invalidates_grouping_and_class_creation(self):
+        self.grouping._insertAllSteps()
+        previousSteps = self.grouping.getSteps()
+        for step in previousSteps:
+            step.setFinished()
+
+        with patch.object(self.grouping, "loadSteps", return_value=previousSteps):
+            self.grouping._steps = []
+            self.grouping._insertAllSteps()
+            self.assertEqual(self.grouping._Protocol__updateDoneSteps(), 3)
+
+            self.grouping.groupingMode.set(GroupingModes.MIN_THRESHOLD.value)
+            self.grouping._steps = []
+            self.grouping._insertAllSteps()
+            self.assertEqual(self.grouping._Protocol__updateDoneSteps(), 1)
+            self.assertEqual(
+                [step.isFinished() for step in self.grouping.getSteps()],
+                [True, False, False],
+            )
+
+    def test_grouping_rerun_replaces_both_star_files_at_their_original_paths(self):
+        groupedPath = Path(self.grouping._getGroupingOutputStarPath())
+        referencePath = Path(self.grouping._getGroupingReferenceMetadataPath())
+        inputId = self.grouping.inputParticles.getUniqueId()
+        groupingArgs = self.grouping._getGroupingArgs()
+
+        def writeOutputs(program, args, **kwargs):
+            tokens = split(args)
+            self.assertEqual(Path(tokens[tokens.index("--out-star") + 1]), groupedPath)
+            self.assertEqual(Path(tokens[tokens.index("--out-reference-md") + 1]), referencePath)
+            with groupedPath.open("x") as grouped:
+                grouped.write("New memberships")
+            with referencePath.open("x") as references:
+                references.write("New references")
+
+        with (
+            patch.object(self.grouping, "getCondaEnv", return_value={}),
+            patch.object(self.grouping, "runJob", side_effect=writeOutputs),
+        ):
+            paths = self.grouping.groupIntoConesStep(inputId, groupingArgs)
+        self.assertEqual(paths, (str(groupedPath), str(referencePath)))
+        self.assertEqual(groupedPath.read_text(), "New memberships")
+        self.assertEqual(referencePath.read_text(), "New references")
 
     def _createParticles(self):
         stack = str(self.root / "original.mrcs")
