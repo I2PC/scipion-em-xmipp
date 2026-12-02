@@ -179,29 +179,22 @@ def add_estimator_section(form):
         "gmmInitialBadWeight",
         FloatParam,
         condition="gmmReweighting",
-        default=0.05,
+        default=0.15,
         help="Initial weight for the GMM component with a lower mean weight",
+        validators=[
+            lambda value: []
+            if value is not None and 0 < value < 1
+            else ["Must be strictly between 0 and 1."]
+        ],
         expertLevel=LEVEL_ADVANCED,
         label="Initial bad component weight",
-    )
-    form.addParam(
-        "gmmInitialBadQuantile",
-        FloatParam,
-        condition="gmmReweighting",
-        default=0.05,
-        help=(
-            "Quantile used to calculate the mean for the GMM component with a "
-            "lower mean weight. Because this is the component with a lower mean, "
-            "the provided quantile should be between 0 and 0.5."
-        ),
-        expertLevel=LEVEL_ADVANCED,
-        label="Initial bad component mean",
     )
 
 
 def build_estimator_args(protocol) -> list[str]:
     """Return shared CLI tokens for the configured estimator."""
     if protocol.gmmReweighting.get():
+        badWeight = protocol.gmmInitialBadWeight.get()
         args = [
             "--gmm",
             "--estimator-max-iter",
@@ -209,9 +202,9 @@ def build_estimator_args(protocol) -> list[str]:
             "--gmm-external-max-iter",
             str(protocol.gmmIterations.get()),
             "--gmm-initial-bad-weight",
-            str(protocol.gmmInitialBadWeight.get()),
+            str(badWeight),
             "--gmm-initial-bad-quantile",
-            str(protocol.gmmInitialBadQuantile.get()),
+            str(badWeight / 2),
         ]
         if protocol.checkDegenerateGmm.get():
             args.extend(
@@ -485,10 +478,14 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             or correctedLocations.keys() != set(correctionIds.values())
             or not all(correctedLocations.values())
         ):
-            raise RuntimeError("CTF correction did not return one image per unique input.")
+            raise RuntimeError(
+                "CTF correction did not return one image per unique input."
+            )
 
         # Match the Wiener output schema while keeping membership-specific values.
-        droppedLabels = set(memberships.getActiveLabels()) - set(corrected.getActiveLabels())
+        droppedLabels = set(memberships.getActiveLabels()) - set(
+            corrected.getActiveLabels()
+        )
         alignedInputs = md.MetaData()
         for row, correctionId in zip(md.iterRows(memberships), membershipCorrectionIds):
             for label in droppedLabels:
@@ -623,7 +620,9 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         if not Path(path).exists():
             return {}
         return {
-            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(md.MDL_COMMENT)
+            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(
+                md.MDL_COMMENT
+            )
             for row in md.iterRows(path)
         }
 
