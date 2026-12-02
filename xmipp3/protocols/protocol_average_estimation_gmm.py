@@ -32,8 +32,8 @@ from shlex import join
 
 import numpy as np
 import pwem.emlib.metadata as md
-from pwem.emlib import Image
 from pwem.constants import ALIGN_2D
+from pwem.emlib import Image
 from pwem.objects import Class2D, Particle, SetOfClasses2D, SetOfParticles
 from pwem.protocols import ProtClassify2D
 from pyworkflow import VERSION_3_0
@@ -179,29 +179,22 @@ def add_estimator_section(form):
         "gmmInitialBadWeight",
         FloatParam,
         condition="gmmReweighting",
-        default=0.05,
+        default=0.15,
         help="Initial weight for the GMM component with a lower mean weight",
+        validators=[
+            lambda value: []
+            if value is not None and 0 < value < 1
+            else ["Must be strictly between 0 and 1."]
+        ],
         expertLevel=LEVEL_ADVANCED,
         label="Initial bad component weight",
-    )
-    form.addParam(
-        "gmmInitialBadQuantile",
-        FloatParam,
-        condition="gmmReweighting",
-        default=0.05,
-        help=(
-            "Quantile used to calculate the mean for the GMM component with a "
-            "lower mean weight. Because this is the component with a lower mean, "
-            "the provided quantile should be between 0 and 0.5."
-        ),
-        expertLevel=LEVEL_ADVANCED,
-        label="Initial bad component mean",
     )
 
 
 def build_estimator_args(protocol) -> list[str]:
     """Return shared CLI tokens for the configured estimator."""
     if protocol.gmmReweighting.get():
+        badWeight = protocol.gmmInitialBadWeight.get()
         args = [
             "--gmm",
             "--estimator-max-iter",
@@ -209,9 +202,9 @@ def build_estimator_args(protocol) -> list[str]:
             "--gmm-external-max-iter",
             str(protocol.gmmIterations.get()),
             "--gmm-initial-bad-weight",
-            str(protocol.gmmInitialBadWeight.get()),
+            str(badWeight),
             "--gmm-initial-bad-quantile",
-            str(protocol.gmmInitialBadQuantile.get()),
+            str(badWeight / 2),
         ]
         if protocol.checkDegenerateGmm.get():
             args.extend(
@@ -444,6 +437,66 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             "xmipp_ctf_correct_wiener2d", join(args), numberOfMpi=self.numberOfMpi.get()
         )
 
+    def _correctMembershipCtf(self, memberships):
+        """Correct each distinct image and CTF once, then restore membership rows."""
+        ctfLabels = [
+            label
+            for label in memberships.getActiveLabels()
+            if md.label2Str(label).lower().startswith("ctf")
+        ]
+        uniqueImages = md.MetaData()
+        correctionIds = {}
+        membershipCorrectionIds = []
+        for row in md.iterRows(memberships):
+            ctfValues = tuple(row.getValue(label) for label in ctfLabels)
+            key = (row.getValue(md.MDL_IMAGE), ctfValues)
+            correctionId = correctionIds.get(key)
+            if correctionId is None:
+                # The output may be reordered, and the original itemId may repeat.
+                correctionId = len(correctionIds) + 1
+                correctionIds[key] = correctionId
+                row.setValue(md.MDL_ITEM_ID, correctionId)
+                row.addToMd(uniqueImages)
+            membershipCorrectionIds.append(correctionId)
+
+        uniquePath = self._getTmpPath("uniqueCtfInputs.xmd")
+        correctedPath = self._getTmpPath("corrected.xmd")
+        uniqueImages.write(uniquePath)
+        self._correctCtf(
+            inputMetadataPath=uniquePath,
+            outputParticlesPath=self._getTmpPath("corrected.mrcs"),
+            outputMetadataPath=correctedPath,
+        )
+
+        corrected = md.MetaData(correctedPath)
+        correctedLocations = {
+            row.getValue(md.MDL_ITEM_ID): row.getValue(md.MDL_IMAGE)
+            for row in md.iterRows(corrected)
+        }
+        if (
+            corrected.size() != uniqueImages.size()
+            or correctedLocations.keys() != set(correctionIds.values())
+            or not all(correctedLocations.values())
+        ):
+            raise RuntimeError(
+                "CTF correction did not return one image per unique input."
+            )
+
+        # Match the Wiener output schema while keeping membership-specific values.
+        droppedLabels = set(memberships.getActiveLabels()) - set(
+            corrected.getActiveLabels()
+        )
+        alignedInputs = md.MetaData()
+        for row, correctionId in zip(md.iterRows(memberships), membershipCorrectionIds):
+            for label in droppedLabels:
+                row.removeLabel(label)
+            row.setValue(md.MDL_IMAGE, correctedLocations[correctionId])
+            row.addToMd(alignedInputs)
+
+        alignmentInputPath = self._getTmpPath("correctedMemberships.xmd")
+        alignedInputs.write(alignmentInputPath)
+        return alignmentInputPath
+
     def _applyAlignment(
         self,
         inputMetadataPath: str | Path,
@@ -567,7 +620,9 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         if not Path(path).exists():
             return {}
         return {
-            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(md.MDL_COMMENT)
+            (row.getValue(md.MDL_ITEM_ID), row.getValue(md.MDL_REF)): row.getValue(
+                md.MDL_COMMENT
+            )
             for row in md.iterRows(path)
         }
 
@@ -598,16 +653,11 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
 
         valid = self._filterImages(self._getInputParticlesPath(), exclusions)
         if valid.size():
-            alignmentInputPath = self._getTmpPath("validParticles.xmd")
-            valid.write(alignmentInputPath)
             if self.correctCtf.get():
-                correctedMetadataPath = self._getTmpPath("corrected.xmd")
-                self._correctCtf(
-                    inputMetadataPath=alignmentInputPath,
-                    outputMetadataPath=correctedMetadataPath,
-                    outputParticlesPath=self._getTmpPath("corrected.mrcs"),
-                )
-                alignmentInputPath = correctedMetadataPath
+                alignmentInputPath = self._correctMembershipCtf(valid)
+            else:
+                alignmentInputPath = self._getTmpPath("validParticles.xmd")
+                valid.write(alignmentInputPath)
 
             self._applyAlignment(
                 inputMetadataPath=alignmentInputPath,
