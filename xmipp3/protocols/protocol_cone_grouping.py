@@ -31,7 +31,7 @@ from pathlib import Path
 from shlex import join
 
 import pwem.emlib.metadata as md
-from pwem.constants import ALIGN_2D
+from pwem.constants import ALIGN_2D, ALIGN_PROJ
 from pwem.objects import Class2D, SetOfClasses2D
 from pwem.protocols import ProtClassify2D
 from pyworkflow import VERSION_3_0
@@ -47,7 +47,7 @@ from pyworkflow.protocol.params import (
 )
 
 from xmipp3.base import XmippProtocol
-from xmipp3.convert import rowToAlignment, writeSetOfParticles
+from xmipp3.convert import alignmentToRow, rowToAlignment, setRowId
 
 _CONE_GEOMETRY_LABELS = (md.MDL_ANGLE_PSI, md.MDL_SHIFT_X, md.MDL_SHIFT_Y, md.MDL_FLIP)
 
@@ -213,7 +213,7 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
     def _getGroupByColumn(self):
         return "cone_group"
 
-    def _getInputMdPath(self):
+    def _getGroupingInputMdPath(self):
         return self._getTmpPath("inputParticles.xmd")
 
     def _getGroupingOutputStarPath(self):
@@ -230,7 +230,7 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
 
         groupingArgs = [
             "--input-xmd",
-            self._getInputMdPath(),
+            self._getGroupingInputMdPath(),
             "--out-star",
             self._getGroupingOutputStarPath(),
             "--out-group-column",
@@ -264,8 +264,16 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
 
     # --------------------------- STEPS functions --------------------------
     def convertInputStep(self, _inputId):
-        inputPath = self._getInputMdPath()
-        writeSetOfParticles(imgSet=self.inputParticles.get(), filename=inputPath)
+        inputPath = self._getGroupingInputMdPath()
+        # The grouping command only needs IDs and geometry. Image paths can
+        # contain spaces that the STAR reader would split into extra fields.
+        groupingInput = md.MetaData()
+        for particle in self.inputParticles.get():
+            row = md.Row()
+            setRowId(row, particle)
+            alignmentToRow(particle.getTransform(), row, ALIGN_PROJ)
+            row.writeToMd(groupingInput, groupingInput.addObject())
+        groupingInput.write(f"Particles@{inputPath}")
         return inputPath
 
     def groupIntoConesStep(self, _inputId, groupingArgs):
