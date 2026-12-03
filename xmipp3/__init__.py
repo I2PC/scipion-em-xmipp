@@ -157,7 +157,6 @@ class Plugin(pwem.Plugin):
             Scipion-defined software can be used as dependencies
             by using its name as string.
         """
-        print(f'{XMIPP3_INSTALL_CONDA_DEPENDENCIES}: {cls.getVar(XMIPP3_INSTALL_CONDA_DEPENDENCIES, INSTALL_CONDA_DEPENDENCIES_DEFAULT_VALUE)}')
 
         # Determine if we are on a development 
         bundleDir = cls.__getBundleDirectory()
@@ -249,7 +248,6 @@ class Plugin(pwem.Plugin):
         envs = json.loads(result.stdout)["envs"]
 
         if any(env.rstrip("/").endswith(f"/{xmipp3_env_name}") for env in envs):
-            print("Conda environment xmipp3 already exists. Skipping creation.")
             return False
 
         return True
