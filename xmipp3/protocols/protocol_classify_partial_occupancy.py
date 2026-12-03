@@ -173,9 +173,28 @@ class XmippProtClassifyPartialOccupancy(EMProtocol):
         outputSet.copyInfo(inputSet)
         readSetOfParticles(self._getExtraPath(self.OUTPUT_PARTICLES_XMD), 
                            outputSet,
-                           extraLabels=[emlib.MDL_ZSCORE, 
-                                        emlib.MDL_AVG,
-                                        emlib.MDL_STDDEV])
+                           extraLabels=[emlib.MDL_SUBTRACTION_R2,
+                                        emlib.MDL_SUBTRACTION_BETA0,
+                                        emlib.MDL_SUBTRACTION_BETA1,
+                                        emlib.MDL_SUBTRACTION_B,
+                                        emlib.MDL_LIKELIHODD_I,
+                                        emlib.MDL_LIKELIHODD_ISUBP,
+                                        emlib.MDL_LIKELIHODD_DELTA,
+                                        emlib.MDL_ENTROPY_I,
+                                        emlib.MDL_ENTROPY_ISUBP,
+                                        emlib.MDL_ENTROPY_DELTA,
+                                        emlib.MDL_KULLBACK_LIEBER_I,
+                                        emlib.MDL_KULLBACK_LIEBER_ISUBP,
+                                        emlib.MDL_KULLBACK_LIEBER_DELTA,
+                                        emlib.MDL_RADIAL_LIKELIHOOD_I,
+                                        emlib.MDL_RADIAL_LIKELIHOOD_ISUBP,
+                                        emlib.MDL_RADIAL_LIKELIHOOD_DELTA,
+                                        emlib.MDL_CROSS_ENTROPY_I,
+                                        emlib.MDL_CROSS_ENTROPY_ISUBP,
+                                        emlib.MDL_CROSS_ENTROPY_DELTA,
+                                        emlib.MDL_ENERGY_I,
+                                        emlib.MDL_ENERGY_ISUBP,
+                                        emlib.MDL_ENERGY_DELTA])
         self._defineOutputs(outputParticles=outputSet)
         self._defineSourceRelation(inputSet, outputSet)
 
