@@ -27,6 +27,7 @@
 # **************************************************************************
 
 import subprocess
+import unittest
 
 from pyworkflow.tests import *
 from pyworkflow.utils.properties import colorText
@@ -218,6 +219,28 @@ class TestConvertBase(BaseTest):
             pw.utils.cleanPath(outputFn)
                 
     
+class TestAlignmentExport(unittest.TestCase):
+    def test_export_preserves_reflected_transform(self):
+        for align_type in (ALIGN_2D, ALIGN_3D):
+            with self.subTest(align_type=align_type):
+                source = metadata.Row()
+                source.setValue(emlib.MDL_ANGLE_PSI, 27.0)
+                source.setValue(emlib.MDL_SHIFT_X, 3.25)
+                source.setValue(emlib.MDL_SHIFT_Y, -2.5)
+                source.setValue(emlib.MDL_FLIP, True)
+                alignment = rowToAlignment(source, align_type)
+                original = alignment.getMatrix().copy()
+
+                first = metadata.Row()
+                second = metadata.Row()
+                alignmentToRow(alignment, first, align_type)
+                np.testing.assert_array_equal(alignment.getMatrix(), original)
+                alignmentToRow(alignment, second, align_type)
+                np.testing.assert_array_equal(alignment.getMatrix(), original)
+                self.assertTrue(first.getValue(emlib.MDL_FLIP))
+                self.assertTrue(second.getValue(emlib.MDL_FLIP))
+
+
 class TestAlignment(TestConvertBase):
     IS_ALIGNMENT = True
     CMD = "xmipp_transform_geometry  -i %(mdFn)s -o %(outputFn)s --apply_transform"
