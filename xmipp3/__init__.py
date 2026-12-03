@@ -220,10 +220,7 @@ class Plugin(pwem.Plugin):
 	            )
 
         ## EXTRA PACKAGES ##
-        print("DEBUG: defineBinaries called")
-        print(f"DEBUG: environment={os.environ.get('CONDA_PREFIX')}")
         installDeepLearningToolkit(cls, env)
-        print("DEBUG: DLTK registration completed")
 
     @classmethod
     def __getBundleDirectory(cls):
