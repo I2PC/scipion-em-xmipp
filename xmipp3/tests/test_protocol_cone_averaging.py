@@ -1,3 +1,6 @@
+import os
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from shlex import split
 from tempfile import TemporaryDirectory
@@ -7,11 +10,12 @@ from unittest.mock import patch
 import mrcfile
 import numpy as np
 from pwem.objects import CTFModel, Particle, SetOfClasses2D, SetOfParticles, Transform
-
 from pwem.protocols import EMProtocol
+from pyworkflow.project import Manager
+from pyworkflow.protocol import MODE_RESUME
 
+from xmipp3.base import getXmippPath
 from xmipp3.protocols.protocol_cone_grouping import GroupingModes, XmippProtConeGrouping
-
 
 PROJECTION_MATRIX = np.array(
     [[0, 0, 1, 1.5], [0, 1, 0, -2.5], [-1, 0, 0, 3.5], [0, 0, 0, 1]]
@@ -24,12 +28,34 @@ DEFOCUS = (15000.0, 13500.0, 23.0)
 PHASE_SHIFT = 0.25
 
 
+def _createParticles(root):
+    stack = str(root / "original particles.mrcs")
+    mrcfile.write(stack, np.zeros((2, 8, 8), dtype=np.float32))
+    particles = SetOfParticles(filename=str(root / "input.sqlite"))
+    particles.setSamplingRate(1.5)
+    particles.setAlignmentProj()
+    particles.setHasCTF(True)
+    ctf = CTFModel()
+    ctf.setStandardDefocus(*DEFOCUS)
+    ctf.setResolution(4.0)
+    ctf.setFitQuality(0.8)
+    ctf.setPhaseShift(PHASE_SHIFT)
+    for itemId, index in ((42, 2), (59, 1)):
+        particle = Particle(objId=itemId, location=(index, stack))
+        particle.setTransform(Transform(matrix=PROJECTION_MATRIX.copy()))
+        particle.setCTF(ctf.clone())
+        particles.append(particle)
+    particles.write()
+    return particles
+
+
 class TestConeGrouping(TestCase):
     def setUp(self):
         tmpdir = TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         self.root = Path(tmpdir.name)
-        self.particles = self._createParticles()
+        self.particles = _createParticles(self.root)
+        self.addCleanup(self.particles.close)
 
         self.grouping = self._prepareProtocol(
             XmippProtConeGrouping(groupingMode=GroupingModes.THRESHOLD.value)
@@ -163,27 +189,6 @@ class TestConeGrouping(TestCase):
         self.assertEqual(groupedPath.read_text(), "New memberships")
         self.assertEqual(referencePath.read_text(), "New references")
 
-    def _createParticles(self):
-        stack = str(self.root / "original.mrcs")
-        mrcfile.write(stack, np.zeros((2, 8, 8), dtype=np.float32))
-        particles = SetOfParticles(filename=str(self.root / "input.sqlite"))
-        self.addCleanup(particles.close)
-        particles.setSamplingRate(1.5)
-        particles.setAlignmentProj()
-        particles.setHasCTF(True)
-        ctf = CTFModel()
-        ctf.setStandardDefocus(*DEFOCUS)
-        ctf.setResolution(4.0)
-        ctf.setFitQuality(0.8)
-        ctf.setPhaseShift(PHASE_SHIFT)
-        for itemId, index in ((42, 2), (59, 1)):
-            particle = Particle(objId=itemId, location=(index, stack))
-            particle.setTransform(Transform(matrix=PROJECTION_MATRIX.copy()))
-            particle.setCTF(ctf.clone())
-            particles.append(particle)
-        particles.write()
-        return particles
-
     def _prepareProtocol(self, protocol):
         protocol.setWorkingDir(str(self.root / type(protocol).__name__))
         protocol.makeWorkingDir()
@@ -200,3 +205,64 @@ class TestConeGrouping(TestCase):
         np.testing.assert_allclose(
             member.getTransform().getMatrix(), CONE_MATRICES[cone.getObjId()], atol=1e-12
         )
+
+
+class TestConeGroupingEndToEnd(TestCase):
+    def test_grouping_and_continue_with_spaces_in_stack_filename(self):
+        if not Path(getXmippPath("bin", "xmipp_cone_grouping")).is_file():
+            self.skipTest("Requires xmipp_cone_grouping in the Xmipp installation")
+
+        tmpdir = TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        project = Manager(workspace=tmpdir.name).createProject("cone-grouping")
+        self.addCleanup(project.closeMapper)
+        os.chdir(project.path)
+
+        particles = _createParticles(Path(tmpdir.name))
+        self.addCleanup(particles.close)
+        source = project.newProtocol(EMProtocol)
+        project.saveProtocol(source)
+        source._defineOutputs(outputParticles=particles)
+        source.setFinished()
+        source._store()
+
+        protocol = project.newProtocol(
+            XmippProtConeGrouping,
+            numberOfGroups=3,
+            groupingMode=GroupingModes.THRESHOLD.value,
+            angularThresholdDeg=90,
+        )
+        protocol.inputParticles.set(source)
+        protocol.inputParticles.setExtended("outputParticles")
+        project.launchProtocol(protocol, wait=True)
+        self.assertTrue(protocol.isFinished(), protocol.getError())
+
+        memberships = Counter()
+        with closing(protocol.outputClasses) as classes:
+            for cone in classes:
+                with closing(cone):
+                    self.assertTrue(cone.hasAlignment2D())
+                    for member in cone:
+                        itemId = member.getObjId()
+                        memberships[itemId] += 1
+                        self.assertEqual(member.getLocation(), particles[itemId].getLocation())
+                        self.assertEqual(member.getCTF().getDefocus(), DEFOCUS)
+                        self.assertAlmostEqual(member.getCTF().getPhaseShift(), PHASE_SHIFT)
+                        np.testing.assert_allclose(
+                            member.getTransform().getMatrix()[2, [0, 1, 3]], 0, atol=1e-12
+                        )
+        self.assertEqual(set(memberships), particles.getIdSet())
+        self.assertGreater(min(memberships.values()), 1)
+
+        protocol.groupingMode.set(GroupingModes.NEAREST.value)
+        protocol.runMode.set(MODE_RESUME)
+        project.launchProtocol(protocol, wait=True)
+        self.assertTrue(protocol.isFinished(), protocol.getError())
+
+        memberships.clear()
+        with closing(SetOfClasses2D(filename=protocol.outputClasses.getFileName())) as classes:
+            for cone in classes:
+                with closing(cone):
+                    memberships.update(cone.getIdSet())
+        self.assertEqual(memberships, Counter(particles.getIdSet()))
