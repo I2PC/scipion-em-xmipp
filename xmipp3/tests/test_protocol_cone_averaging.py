@@ -96,6 +96,29 @@ class TestConeGrouping(TestCase):
                 )
         createClasses.assert_not_called()
 
+    def test_grouping_requires_valid_mode_and_nonblank_symmetry(self):
+        for mode in (None, 99):
+            with self.subTest(mode=mode):
+                self.grouping.groupingMode.set(mode)
+                self.assertIn("Select a valid grouping mode.", self.grouping._validate())
+        self.grouping.groupingMode.set(GroupingModes.NEAREST.value)
+
+        for symmetry in (None, "   "):
+            with self.subTest(symmetry=symmetry):
+                self.grouping.symmetryGroup.set(symmetry)
+                self.assertIn("Symmetry group is required.", self.grouping._validate())
+
+    def test_blank_angular_threshold_is_valid_only_outside_threshold_mode(self):
+        self.grouping.angularThresholdDeg.set(None)
+        self.assertIn(
+            "Angular threshold must be finite and between 0 and 90 degrees.",
+            self.grouping._validate(),
+        )
+        for mode in (GroupingModes.NEAREST, GroupingModes.MIN_THRESHOLD):
+            with self.subTest(mode=mode):
+                self.grouping.groupingMode.set(mode.value)
+                self.assertEqual(self.grouping._validate(), [])
+
     def test_mode_change_invalidates_grouping_and_class_creation(self):
         self.grouping._insertAllSteps()
         previousSteps = self.grouping.getSteps()

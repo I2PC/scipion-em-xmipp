@@ -192,9 +192,16 @@ class XmippProtConeGrouping(ProtClassify2D, XmippProtocol):
             if value is None or value <= 0:
                 errors.append(f"{label} must be a positive integer.")
 
-        if self.groupingMode.get() == GroupingModes.THRESHOLD.value:
+        symmetry = self.symmetryGroup.get()
+        if not symmetry or not symmetry.strip():
+            errors.append("Symmetry group is required.")
+
+        mode = self.groupingMode.get()
+        if mode not in tuple(GroupingModes):
+            errors.append("Select a valid grouping mode.")
+        elif mode == GroupingModes.THRESHOLD:
             radius = self.angularThresholdDeg.get()
-            if not isfinite(radius) or not 0 <= radius <= 90:
+            if radius is None or not isfinite(radius) or not 0 <= radius <= 90:
                 errors.append(
                     "Angular threshold must be finite and between 0 and 90 degrees."
                 )
