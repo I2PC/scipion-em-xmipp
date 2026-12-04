@@ -321,9 +321,11 @@ class TestXmippParticlePickConsensusRegression(BaseTest):
         prot.getMainInput = lambda: MainInput()
         prot._getPath = lambda baseName: '/tmp/' + baseName
 
+        # Outputs are now looked up by their logical attribute name
+        # (consensusCoordinates), not by a legacy SQLite file name.
         outputSet = prot._loadOutputSet(
             FreshOutputSet,
-            'coordinates.sqlite',
+            prot.outputName,
         )
 
         self.assertIs(

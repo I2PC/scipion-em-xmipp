@@ -164,6 +164,10 @@ class TestStreamingBackendIndependence(unittest.TestCase):
             def _getFirstJoinStep(self):
                 return JoinStepStub()
 
+            def _doMovieFolderCleanUp(self):
+                # Folder cleanup is unrelated to completion; keep it off.
+                return False
+
         protocol = ProtocolStub()
         XmippProtFlexAlign._checkNewOutput(protocol)
         self.assertTrue(protocol.finished)
@@ -175,8 +179,10 @@ class TestStreamingBackendIndependence(unittest.TestCase):
         processedMovieIds = []
 
         class ProtocolStub:
-            def _getPersistedOutputMovieIds(self):
-                return {11}
+            # The resume check reads the persisted-id cache that
+            # stepsGeneratorStep restores once on Continue, so worker
+            # steps never query the output set themselves.
+            _persistedOutputIds = {"outputMovies": {11}}
 
             def _getOutputMovieFolder(self, movie):
                 return "/should/not/be/used"
@@ -390,6 +396,10 @@ class TestStreamingBackendIndependence(unittest.TestCase):
             def _getFirstJoinStep(self):
                 return None
 
+            def _doMovieFolderCleanUp(self):
+                # Folder cleanup is unrelated to the repair; keep it off.
+                return False
+
         protocol = ProtocolStub()
 
         XmippProtFlexAlign._checkNewOutput(protocol)
@@ -540,6 +550,15 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _getFirstJoinStep(self):
                 return None
+
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
 
         protocol = ProtocolStub()
         XmippProtMovieGain._checkNewOutput(protocol)
@@ -746,7 +765,8 @@ class TestStreamingBackendIndependence(unittest.TestCase):
                     return self.outputMovies
                 raise AssertionError('Unexpected output set: %s' % baseName)
 
-            def updateGainsOutput(self, movie, outputSet, imageFile):
+            def updateGainsOutput(self, movie, outputSet, imageFile, knownIds=None):
+                # knownIds only saves re-reading the output ids per movie.
                 outputSet.append(movie)
                 return outputSet
 
@@ -758,6 +778,15 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _getFirstJoinStep(self):
                 return None
+
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
 
         protocol = ProtocolStub()
         XmippProtMovieGain._checkNewOutput(protocol)
@@ -891,7 +920,7 @@ class TestStreamingBackendIndependence(unittest.TestCase):
         persisted = protocol._getPersistedCandidateIds('outputMovies', {13, 11})
 
         self.assertEqual(persisted, {11, 13})
-        self.assertEqual(calls, [{"orderBy": "id", "direction": "ASC", "where": "id IN (11, 13)"}])
+        self.assertEqual(calls, [{"orderBy": "id", "direction": "ASC", "where": "id IN (11,13)"}])
 
     def test_MovieGainAcknowledgesOnlyAfterCandidateOutputIsPersisted(self):
         candidateCalls = []
@@ -953,6 +982,15 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _getFirstJoinStep(self):
                 return None
+
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
 
         protocol = ProtocolStub()
         XmippProtMovieGain._checkNewOutput(protocol)
@@ -1260,6 +1298,15 @@ class TestStreamingBackendIndependence(unittest.TestCase):
             def _getFirstJoinStep(self):
                 return None
 
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
+
         protocol = ProtocolStub()
         XmippProtMovieGain._checkNewOutput(protocol)
 
@@ -1269,23 +1316,40 @@ class TestStreamingBackendIndependence(unittest.TestCase):
         self.assertFalse(protocol.finished)
 
     def test_StreamingOutputCompletionEventAvoidsPendingStepScan(self):
+        # Polling reads the steps of items still pending, because a step can
+        # finish before its owner is recorded (dc9317c1). An item already
+        # reported by the completion event, or already acknowledged, must
+        # not have its step read again: the cost follows work in flight.
+        statusReads = []
+
         class StepStub:
+            def __init__(self, itemId, finished=False):
+                self.itemId = itemId
+                self.finished = finished
+
             def isFinished(self):
-                raise AssertionError('Normal polling must not scan pending step statuses after initialization')
+                if self.itemId != 11:
+                    raise AssertionError('Polling must not read the step of item %d: '
+                                         'it is already known finished or acknowledged'
+                                         % self.itemId)
+                statusReads.append(self.itemId)
+                return self.finished
 
         class ProtocolStub(XmippStreamingMoviesMixin):
             def __init__(self):
-                self.insertedDict = {11: 1, 12: 2}
-                self._steps = [StepStub(), StepStub()]
+                self.insertedDict = {10: 1, 11: 2, 12: 3}
+                self._steps = [StepStub(10, True), StepStub(11), StepStub(12, True)]
+                self._acknowledgedFinishedIds = {10}
                 self._pendingInsertedIds = {11, 12}
-                self._streamingStepToItemId = {1: 11, 2: 12}
+                self._streamingStepToItemId = {2: 11, 3: 12}
                 self._finishedInsertedIds = set()
                 self._finishedInsertedIdsRestored = True
 
         protocol = ProtocolStub()
-        protocol._recordFinishedInsertedStep(2)
+        protocol._recordFinishedInsertedStep(3)
 
         self.assertEqual(protocol._getFinishedInsertedIds(), {12})
+        self.assertEqual(statusReads, [11])
 
     def test_MovieGainUsesProtStreamingBaseLifecycle(self):
         from pyworkflow.protocol import ProtStreamingBase
@@ -1312,6 +1376,14 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _getStreamingSleepOnWait(self):
                 return 0
+
+            # The stub skips Protocol.__init__, so there is no runMode or
+            # status: a fresh, healthy run.
+            def isContinued(self):
+                return False
+
+            def isFailed(self):
+                return False
 
         protocol = ProtocolStub()
         protocol.stepsGeneratorStep()
@@ -1834,6 +1906,19 @@ class TestStreamingBackendIndependence(unittest.TestCase):
             def _getFirstJoinStep(self):
                 return None
 
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
+
+            def _failedMovieIds(self):
+                # No movie failed in this scenario.
+                return set()
+
         protocol = ProtocolStub()
 
         XmippProtMovieGain._checkNewOutput(protocol)
@@ -1923,6 +2008,19 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _getFirstJoinStep(self):
                 return None
+
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
+
+            def _failedMovieIds(self):
+                # No movie failed in this scenario.
+                return set()
 
         protocol = ProtocolStub()
 
@@ -2049,6 +2147,19 @@ class TestStreamingBackendIndependence(unittest.TestCase):
 
             def _updateOutputSet(self, outputName, outputSet, streamMode):
                 self.updatedIds = [item.getObjId() for item in outputSet.items]
+
+            # MovieGain-only helpers that _checkNewOutput relies on; the
+            # stub only inherits the shared mixin, so borrow them.
+            def _gainMovieIds(self, movieIds):
+                return XmippProtMovieGain._gainMovieIds(self, movieIds)
+
+            def _failIfEveryGainEstimationFailed(self, movieIds, estimatedIds, residualIds):
+                return XmippProtMovieGain._failIfEveryGainEstimationFailed(
+                    self, movieIds, estimatedIds, residualIds)
+
+            def _failedMovieIds(self):
+                # No movie failed in this scenario.
+                return set()
 
         protocol = ProtocolStub()
 

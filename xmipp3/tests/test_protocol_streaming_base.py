@@ -925,6 +925,12 @@ class TestXmippMovieMaxShiftLateSiblingMicrograph(unittest.TestCase):
             discardedIds = []
             isStreamClosed = False
             finished = False
+            # The real give-up rule for a missing sibling mic: with the
+            # input open it never gives up, so the mic stays pending.
+            MIC_VISIBILITY_MAX_CHECKS = (
+                XmippProtMovieMaxShift.MIC_VISIBILITY_MAX_CHECKS
+            )
+            _stopWaitingForMic = XmippProtMovieMaxShift._stopWaitingForMic
 
             def _getAllDoneIds(self):
                 accepted = sorted(
@@ -1748,6 +1754,12 @@ class TestXmippTiltAnalysisStreamingBase(unittest.TestCase):
             outputMicrographs = acceptedOutput
             discardedMicrographs = discardedOutput
             processedIds = [7, 8]
+            # Micrographs left out for failed stats are tracked by the
+            # real protocol helpers; the harness reuses them.
+            _excludedMicIds = XmippProtTiltAnalysis._excludedMicIds
+            _failIfEveryMicrographFailed = (
+                XmippProtTiltAnalysis._failIfEveryMicrographFailed
+            )
             isStreamClosed = False
             micsFn = "unused"
             meanCorr_threshold = _Value(0.5)
@@ -1867,6 +1879,12 @@ class TestXmippTiltAnalysisStreamingBase(unittest.TestCase):
             processedIds = []
             isStreamClosed = False
             finished = False
+            # Micrographs left out for failed stats are tracked by the
+            # real protocol helpers; the harness reuses them.
+            _excludedMicIds = XmippProtTiltAnalysis._excludedMicIds
+            _failIfEveryMicrographFailed = (
+                XmippProtTiltAnalysis._failIfEveryMicrographFailed
+            )
 
             @property
             def micsFn(self):
@@ -1963,6 +1981,12 @@ class TestXmippTiltAnalysisStreamingBase(unittest.TestCase):
             inputMicrographs = pointer
             outputMicrographs = acceptedOutput
             processedIds = [7]
+            # Micrographs left out for failed stats are tracked by the
+            # real protocol helpers; the harness reuses them.
+            _excludedMicIds = XmippProtTiltAnalysis._excludedMicIds
+            _failIfEveryMicrographFailed = (
+                XmippProtTiltAnalysis._failIfEveryMicrographFailed
+            )
             isStreamClosed = False
             meanCorr_threshold = _Value(0.5)
             stdCorr_threshold = _Value(0.1)
@@ -2773,6 +2797,9 @@ class TestXmippCTFConsensusStreamingBase(unittest.TestCase):
             isStreamClosed = False
             acceptedIds = {1: 'T'}
             discardedIds = {2: 'F'}
+            # CTFs settled without being published (never visible) count
+            # as done; the real helper keeps that set.
+            _droppedCtfIds = XmippProtCTFConsensus._droppedCtfIds
             ctfFn1 = "legacy-unused-by-this-test.sqlite"
             outputCTF = acceptedOutput
             outputCTFDiscarded = discardedOutput
@@ -2859,6 +2886,9 @@ class TestXmippCTFConsensusStreamingBase(unittest.TestCase):
             isStreamClosed = True
             insertedIds = [1, 2]
             acceptedIds = {1: 'T', 2: 'T'}
+            # CTFs settled without being published (never visible) count
+            # as done; the real helper keeps that set.
+            _droppedCtfIds = XmippProtCTFConsensus._droppedCtfIds
             discardedIds = {}
             outputCTF = acceptedOutput
 
@@ -3348,6 +3378,9 @@ class TestXmippCTFConsensusStreamingBase(unittest.TestCase):
             inputCTF2 = pointer2
             calculateConsensus = True
             runMode = _RunMode()
+            # Once both inputs close, the real protocol settles the CTFs
+            # present in only one of them; here every id is matched.
+            _discardUnmatchedCtfs = XmippProtCTFConsensus._discardUnmatchedCtfs
 
             def _getFirstJoinStep(self):
                 return None
@@ -5783,6 +5816,9 @@ class TestXmippPreprocessMicrographsNoDoneAllSidecar(unittest.TestCase):
             streamClosed = False
             finished = False
             doDownsample = False
+            # Failed micrographs count as processed; the real helper
+            # keeps them (none failed here).
+            _failedMicIds = XmippProtPreprocessMicrographs._failedMicIds
 
             def _isMicPipelineDone(self, mic):
                 return True
@@ -5840,6 +5876,9 @@ class TestXmippPreprocessMicrographsResumeCompletion(unittest.TestCase):
             streamClosed = True
             finished = False
             doDownsample = False
+            # Failed micrographs count as processed; the real helper
+            # keeps them (none failed here).
+            _failedMicIds = XmippProtPreprocessMicrographs._failedMicIds
 
             def _isMicPipelineDone(self, mic):
                 return mic.getObjId() == 2
@@ -6308,7 +6347,10 @@ class TestXmippStreamingFirstPublicationState(unittest.TestCase):
     def testFirstPublicationClearsFirstTimeFlagBeforeTerminalClose(self):
         from xmipp3.protocols.protocol_flexalign import XmippProtFlexAlign
 
-        from xmipp3.protocols.protocol_streaming_base import XmippStreamingBase
+        from xmipp3.protocols.protocol_streaming_base import (
+            XmippStreamingBase,
+            XmippStreamingMoviesMixin,
+        )
 
         class _Movie:
             def getObjId(self):
@@ -6318,6 +6360,15 @@ class TestXmippStreamingFirstPublicationState(unittest.TestCase):
             finished = False
             streamClosed = True
             listOfMovies = [_Movie()]
+            # Failed/unpublished movie bookkeeping comes from the real
+            # mixin; nothing fails in this test.
+            _failedMovieIds = XmippStreamingMoviesMixin._failedMovieIds
+            _unpublishedMovieIds = (
+                XmippStreamingMoviesMixin._unpublishedMovieIds
+            )
+            _failIfEveryMovieFailed = (
+                XmippStreamingMoviesMixin._failIfEveryMovieFailed
+            )
 
             def __init__(self):
                 self.persistedReads = 0
@@ -6394,10 +6445,20 @@ class TestXmippStreamingDurableWorkspaceCleanup(unittest.TestCase):
             finished = False
             streamClosed = False
             listOfMovies = [_Movie(7), _Movie(8)]
+            # Movie 8 is finished but not confirmed durable: the real
+            # mixin settles it as unpublished and reports it.
+            _failedMovieIds = XmippStreamingMoviesMixin._failedMovieIds
+            _unpublishedMovieIds = (
+                XmippStreamingMoviesMixin._unpublishedMovieIds
+            )
+
+            def error(self, message):
+                self.errors.append(message)
 
             def __init__(self):
                 self.persistedReads = 0
                 self.cleaned = []
+                self.errors = []
 
             def _getPersistedOutputMovieIds(self):
                 self.persistedReads += 1
@@ -6434,6 +6495,9 @@ class TestXmippStreamingDurableWorkspaceCleanup(unittest.TestCase):
             "Only the movie confirmed in durable output may be cleaned; "
             "the ambiguously/unpersisted movie workspace must remain.",
         )
+        # The movie that did not reach the output is reported, not lost.
+        self.assertEqual(protocol._unpublishedMovieIds(), {8})
+        self.assertEqual(len(protocol.errors), 1)
 
 
 class _StuckClosedSet:

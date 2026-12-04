@@ -204,14 +204,18 @@ class TestXmippScreenParticlesRegression(BaseTest):
             'xmipp3.protocols.protocol_screen_particles.os.path.exists',
             return_value=False,
         ):
+            # Outputs are looked up by their logical attribute name, not by
+            # a legacy SQLite file name.
             outputSet = prot._loadOutputSet(
                 FreshOutputSetProbe,
-                'outputParticles.sqlite',
+                'outputParticles',
             )
 
         self.assertIs(outputSet, logicalOutput)
         self.assertEqual(1, logicalOutput.enableAppendCalls)
-        self.assertEqual(1, logicalOutput.copyInfoCalls)
+        # Input info is copied only when the output is created; a reused
+        # output already carries it.
+        self.assertEqual(0, logicalOutput.copyInfoCalls)
 
     def testProcessedCheckpointIsWrittenAfterOutputUpdate(self):
         # Regression test: done-tracking checkpoints (_markOutputIdsPersisted
@@ -226,6 +230,14 @@ class TestXmippScreenParticlesRegression(BaseTest):
         partsSet = _FakeOutputSet()
         events = []
 
+        # New data now comes from a finished screening step that still
+        # owns unpublished particle ids, not from the metadata file alone.
+        finishedStep = SimpleNamespace(
+            funcName='sortImagesStep',
+            argsStr='[[2]]',
+            isFinished=lambda: True,
+        )
+        prot._getPendingScreeningStep = lambda: finishedStep
         prot._loadOutputSet = lambda *args: outputSet
         prot._createSetOfParticles = lambda: partsSet
         prot._readMetadataIds = lambda _: [2]
