@@ -7,6 +7,8 @@
 # *
 # *****************************************************************************
 
+import json
+
 from pyworkflow.tests import BaseTest, setupTestProject
 
 from xmipp3.protocols.protocol_eliminate_empty_images import (
@@ -37,25 +39,49 @@ class _FakePartsSet:
     def __len__(self):
         return len(self._items)
 
-    def iterItems(self, orderBy='id', direction='ASC'):
+    def __iter__(self):
+        return iter(sorted(self._items, key=lambda p: p.getObjId()))
+
+    def iterItems(self, orderBy='id', direction='ASC', where=None):
         items = sorted(self._items, key=lambda p: p.getObjId())
+        if where and where.startswith('id IN'):
+            # Batches are read back by exact id membership.
+            wanted = {int(i) for i in where[where.index('(') + 1:-1].split(',')}
+            items = [p for p in items if p.getObjId() in wanted]
         if direction == 'DESC':
             items = list(reversed(items))
         return iter(items)
+
+    def loadAllProperties(self):
+        pass
 
     def close(self):
         self.closed = True
 
 
 class _FakeSet:
-    def __init__(self, size, streamClosed=False):
-        self._size = size
+    def __init__(self, ids, streamClosed=False, size=None):
+        self._ids = set(ids)
+        self._size = len(self._ids) if size is None else size
         self._streamClosed = streamClosed
         self.loaded = False
         self.closed = False
 
     def __len__(self):
         return self._size
+
+    def getSize(self):
+        return self._size
+
+    def getIdSet(self):
+        return set(self._ids)
+
+    def getUniqueValues(self, attr, where=None):
+        ids = sorted(self._ids)
+        if where:
+            threshold = int(where.split('>')[1].strip())
+            ids = [i for i in ids if i > threshold]
+        return ids
 
     def loadAllProperties(self):
         self.loaded = True
@@ -65,6 +91,29 @@ class _FakeSet:
 
     def close(self):
         self.closed = True
+
+
+class _FakeStep:
+    def __init__(self, funcName, args, finished=True):
+        self.funcName = funcName
+        self.argsStr = json.dumps(args)
+        self._finished = finished
+
+    def isFinished(self):
+        return self._finished
+
+
+def _initStreamingState(prot):
+    # The in-memory part of _prepareStreamingGenerator, without its
+    # Resume restore (a new protocol defaults to MODE_RESUME).
+    prot.lenPartsSet = 0
+    prot.outputSize = 0
+    prot.stepCount = 0
+    prot.streamClosed = False
+    prot.finished = False
+    prot._lastInputId = 0
+    prot._scheduledBatchIds = set()
+    prot._activeBatchIndexes = set()
 
 
 class TestXmippEliminateEmptyResume(BaseTest):
@@ -91,72 +140,54 @@ class TestXmippEliminateEmptyResume(BaseTest):
         )
 
     def testStreamingParticleOutputReusesLogicalSetWithoutLegacySqlite(self):
-        from unittest.mock import patch
-
-        class LogicalOutputSet:
-            def __init__(self):
-                self.enableAppendCalls = 0
-                self.copyInfoCalls = 0
-
-            def enableAppend(self):
-                self.enableAppendCalls += 1
-
-            def copyInfo(self, inputSet):
-                self.copyInfoCalls += 1
-
-        class FreshOutputSet:
-            STREAM_OPEN = 1
-
-            def __init__(self, filename=None):
-                self.filename = filename
-
-            def setStreamState(self, state):
-                self.streamState = state
-
-            def copyInfo(self, inputSet):
-                self.inputSet = inputSet
-
         prot = self.newProtocol(XmippProtEliminateEmptyParticles)
         logicalOutput = LogicalOutputSetProbe()
         prot.outputParticles = logicalOutput
         prot.inputImages = object()
         prot._getPath = lambda baseName: '/tmp/' + baseName
 
+        # Outputs are looked up by their logical attribute name, not by a
+        # legacy SQLite file name.
         outputSet = prot._loadOutputSet(
             FreshOutputSetProbe,
-            'outputParticles.sqlite',
+            'outputParticles',
         )
 
         self.assertIs(outputSet, logicalOutput)
         self.assertEqual(1, logicalOutput.enableAppendCalls)
-        self.assertEqual(1, logicalOutput.copyInfoCalls)
+        # Input info is copied only when the output is created; a reused
+        # output already carries it.
+        self.assertEqual(0, logicalOutput.copyInfoCalls)
 
     def testParticlesRestoreStreamingStateFromPersistedOutputs(self):
         prot = self.newProtocol(XmippProtEliminateEmptyParticles)
+        _initStreamingState(prot)
 
-        accepted = _FakeSet(7)
-        eliminated = _FakeSet(3)
-        inputSet = _FakeSet(12, streamClosed=False)
+        accepted = _FakeSet(range(1, 8))
+        eliminated = _FakeSet(range(8, 11))
+        inputSet = _FakeSet(range(1, 13), streamClosed=False)
 
         prot.outputParticles = accepted
         prot.eliminatedParticles = eliminated
         prot.getInput = lambda: inputSet
-        prot._getIdCheckpoint = (
-            lambda inputSet, processedCount: 'checkpoint-%d' % processedCount
-        )
         prot.info = lambda *args, **kwargs: None
 
-        prot._restoreStreamingState()
+        # The progress is now the persisted output ids plus the ids owned
+        # by elimination steps already in the graph (batch 2 is still
+        # unpublished), not a size/creation-time checkpoint.
+        prot._restoreStreamingState([
+            (1, list(range(1, 11))),
+            (2, [11]),
+        ])
 
         self.assertEqual(10, prot.outputSize)
         self.assertEqual(12, prot.lenPartsSet)
         self.assertFalse(prot.streamClosed)
-        self.assertEqual('checkpoint-10', prot.check)
-        self.assertEqual(10, prot._scheduledSize)
+        self.assertEqual(11, prot._lastInputId)
+        self.assertEqual(set(range(1, 12)), prot._scheduledBatchIds)
+        self.assertEqual({1, 2}, prot._activeBatchIndexes)
         self.assertTrue(accepted.loaded)
         self.assertTrue(eliminated.loaded)
-        self.assertTrue(accepted.closed)
-        self.assertTrue(eliminated.closed)
         self.assertTrue(inputSet.closed)
 
     def testStreamingClassOutputReusesLogicalSetWithoutLegacySqlite(self):
@@ -167,6 +198,9 @@ class TestXmippEliminateEmptyResume(BaseTest):
             def __init__(self):
                 self.enableAppendCalls = 0
                 self.closed = False
+
+            def loadAllProperties(self):
+                pass
 
             def enableAppend(self):
                 self.enableAppendCalls += 1
@@ -216,7 +250,7 @@ class TestXmippEliminateEmptyResume(BaseTest):
             prot.createOutputClasses(
                 'output',
                 Set.STREAM_OPEN,
-                {1: 1},
+                {1: ACCEPTED},
             )
 
         self.assertEqual(1, logicalOutput.enableAppendCalls)
@@ -224,48 +258,65 @@ class TestXmippEliminateEmptyResume(BaseTest):
 
     def testClassesRestoreStateWithoutCountingClassOutputsTwice(self):
         prot = self.newProtocol(XmippProtEliminateEmptyClasses)
+        _initStreamingState(prot)
 
-        acceptedAverages = _FakeSet(8)
-        eliminatedAverages = _FakeSet(2)
-        inputSet = _FakeSet(15, streamClosed=True)
+        class ClassOutput(_FakeSet):
+            def getIdSet(self):
+                raise AssertionError(
+                    'Class outputs must not be counted as processed items.'
+                )
+
+        acceptedAverages = _FakeSet(range(1, 9))
+        eliminatedAverages = _FakeSet(range(9, 11))
+        inputSet = _FakeSet(range(1, 16), streamClosed=True)
 
         prot.outputAverages = acceptedAverages
         prot.eliminatedAverages = eliminatedAverages
 
         # These outputs represent the same processed classes and must not
         # contribute again to outputSize on Resume.
-        prot.outputClasses = _FakeSet(8)
-        prot.eliminatedClasses = _FakeSet(2)
+        prot.outputClasses = ClassOutput(range(1, 9))
+        prot.eliminatedClasses = ClassOutput(range(9, 11))
 
         prot.getInput = lambda: inputSet
-        prot._getIdCheckpoint = (
-            lambda inputSet, processedCount: 'checkpoint-%d' % processedCount
-        )
         prot.info = lambda *args, **kwargs: None
 
-        prot._restoreStreamingState()
+        prot._restoreStreamingState([(1, list(range(1, 11)))])
 
         self.assertEqual(10, prot.outputSize)
         self.assertEqual(15, prot.lenPartsSet)
         self.assertTrue(prot.streamClosed)
-        self.assertEqual('checkpoint-10', prot.check)
-        self.assertEqual(10, prot._scheduledSize)
+        self.assertEqual(10, prot._lastInputId)
 
     def testCheckNewInputDoesNotScheduleSameBatchTwice(self):
         prot = self.newProtocol(XmippProtEliminateEmptyParticles)
-        prot._scheduledSize = 10
+        _initStreamingState(prot)
         prot.newDeps = []
 
+        # Ids 1..10 are already owned by an elimination step.
+        prot._scheduledBatchIds = set(range(1, 11))
+        prot._lastInputId = 10
+
         inputStates = iter([
-            (12, False),
-            (12, False),
-            (15, True),
+            _FakeSet(range(1, 13), streamClosed=False),
+            _FakeSet(range(1, 13), streamClosed=False),
+            _FakeSet(range(1, 16), streamClosed=True),
         ])
+        currentInput = {}
         scheduled = []
         updates = []
 
-        prot._getCurrentInputState = lambda: next(inputStates)
-        prot._insertNewPartsSteps = lambda: scheduled.append(True) or []
+        def nextInput():
+            currentInput['set'] = next(inputStates)
+            return currentInput['set']
+
+        def insertBatch(batchIds):
+            scheduled.append(list(batchIds))
+            prot._scheduledBatchIds.update(batchIds)
+            return []
+
+        prot.getInput = nextInput
+        prot._insertNewPartsSteps = insertBatch
         prot.updateSteps = lambda: updates.append(True)
 
         prot._checkNewInput()
@@ -273,34 +324,36 @@ class TestXmippEliminateEmptyResume(BaseTest):
         prot._checkNewInput()
 
         self.assertEqual(
-            2,
-            len(scheduled),
-            "A batch already represented by _scheduledSize must not be scheduled twice."
+            [[11, 12], [13, 14, 15]],
+            scheduled,
+            "Ids already owned by a scheduled batch must not be scheduled twice."
         )
         self.assertEqual(2, len(updates))
-        self.assertEqual(15, prot._scheduledSize)
+        self.assertEqual(15, prot._lastInputId)
         self.assertEqual(15, prot.lenPartsSet)
         self.assertTrue(prot.streamClosed)
+
+    def _newEliminationProtocol(self, inputIds):
+        prot = self.newProtocol(XmippProtEliminateEmptyParticles)
+        _initStreamingState(prot)
+        prot.fnInputMd = "/tmp/input%d.xmd"
+        inputSet = _FakePartsSet([
+            _FakeCreationParticle(objId, "2026-09-01 00:00:00")
+            for objId in inputIds
+        ])
+        prot.getInput = lambda: inputSet
+        return prot
 
     def testCheckpointIsNotAdvancedWhenEliminationJobFails(self):
         from unittest.mock import patch
 
-        # Regression test: the creation-time checkpoint (self.check) must
-        # only advance past a batch once its elimination job has actually
-        # completed. Advancing it beforehand and then having the job fail
-        # would make those items silently skipped forever - they would
-        # never be re-included in a later batch, on retry or on Resume.
-        prot = self.newProtocol(XmippProtEliminateEmptyParticles)
-        prot.check = None
-        prot.fnInputMd = "/tmp/input%d.xmd"
-        prot.fnOutputMd = "/tmp/output.xmd"
-        prot.fnElimMd = "/tmp/eliminated.xmd"
-
-        partsSet = _FakePartsSet([
-            _FakeCreationParticle(1, "2026-09-01 00:00:00"),
-            _FakeCreationParticle(2, "2026-09-02 00:00:00"),
-        ])
-        prot.prepareImages = lambda: partsSet
+        # Regression test: a batch only counts as processed once its
+        # elimination job has actually completed and its items are
+        # published. If the job fails, its items must not be offered for
+        # publishing nor counted as done - otherwise they would be
+        # silently skipped forever, on retry or on Resume.
+        prot = self._newEliminationProtocol([1, 2])
+        prot.prepareImages = lambda batchItems, batchIndex: _FakePartsSet(batchItems)
 
         def failingRunJob(*args, **kwargs):
             raise RuntimeError("simulated elimination job failure")
@@ -311,28 +364,25 @@ class TestXmippEliminateEmptyResume(BaseTest):
             "xmipp3.protocols.protocol_eliminate_empty_images.writeSetOfParticles",
         ):
             with self.assertRaises(RuntimeError):
-                prot.eliminationStep(1)
+                prot.eliminationStep(1, [1, 2])
 
-        self.assertIsNone(
-            prot.check,
-            "The checkpoint must not advance past a batch whose "
-            "elimination job never actually completed.",
+        # The failed step stays in the graph, unfinished.
+        prot._steps = [_FakeStep('eliminationStep', [1, [1, 2]], finished=False)]
+        prot._activeBatchIndexes = {1}
+
+        self.assertEqual(
+            [],
+            prot._getReadyEliminationBatches(),
+            "A batch whose elimination job never completed must not be "
+            "offered for publishing.",
         )
+        self.assertEqual(set(), prot._getPersistedProcessedIds())
 
     def testCheckpointAdvancesAfterEliminationJobSucceeds(self):
         from unittest.mock import patch
 
-        prot = self.newProtocol(XmippProtEliminateEmptyParticles)
-        prot.check = None
-        prot.fnInputMd = "/tmp/input%d.xmd"
-        prot.fnOutputMd = "/tmp/output.xmd"
-        prot.fnElimMd = "/tmp/eliminated.xmd"
-
-        partsSet = _FakePartsSet([
-            _FakeCreationParticle(1, "2026-09-01 00:00:00"),
-            _FakeCreationParticle(2, "2026-09-02 00:00:00"),
-        ])
-        prot.prepareImages = lambda: partsSet
+        prot = self._newEliminationProtocol([1, 2])
+        prot.prepareImages = lambda batchItems, batchIndex: _FakePartsSet(batchItems)
 
         runCalls = []
         prot.runJob = lambda *args, **kwargs: runCalls.append(args)
@@ -340,10 +390,19 @@ class TestXmippEliminateEmptyResume(BaseTest):
         with patch(
             "xmipp3.protocols.protocol_eliminate_empty_images.writeSetOfParticles",
         ):
-            prot.eliminationStep(1)
+            prot.eliminationStep(1, [1, 2])
 
         self.assertEqual(1, len(runCalls))
-        self.assertEqual(2, prot.check)
+
+        prot._steps = [_FakeStep('eliminationStep', [1, [1, 2]], finished=True)]
+        prot._activeBatchIndexes = {1}
+        self.assertEqual([(1, [1, 2])], prot._getReadyEliminationBatches())
+
+        # Once its items are persisted in the outputs, the batch is done.
+        prot.outputParticles = _FakeSet([1])
+        prot.eliminatedParticles = _FakeSet([2])
+        self.assertEqual([], prot._getReadyEliminationBatches())
+        self.assertEqual({1, 2}, prot._getPersistedProcessedIds())
 
     def testEliminationStepFiltersInputByIdNotCreationTime(self):
         from unittest.mock import patch
@@ -352,36 +411,36 @@ class TestXmippEliminateEmptyResume(BaseTest):
         # only second-level precision under SQLite (no microseconds), so
         # two particles created within the same second could be silently
         # and permanently skipped once the strict '>' comparison moved
-        # past that second. Filtering by id instead is immune to this,
-        # since ids are always unique.
-        prot = self.newProtocol(XmippProtEliminateEmptyParticles)
-        prot.check = 5
-        prot.fnInputMd = "/tmp/input%d.xmd"
-        prot.fnOutputMd = "/tmp/output.xmd"
-        prot.fnElimMd = "/tmp/eliminated.xmd"
+        # past that second. Each batch now reads its exact ids, which are
+        # always unique.
+        prot = self._newEliminationProtocol([5, 6, 7])
+        prepared = {}
 
-        partsSet = _FakePartsSet([
-            _FakeCreationParticle(6, "2026-09-01 00:00:00"),
-        ])
-        prot.prepareImages = lambda: partsSet
+        def prepareImages(batchItems, batchIndex):
+            prepared['ids'] = [item.getObjId() for item in batchItems]
+            return _FakePartsSet(batchItems)
+
+        prot.prepareImages = prepareImages
         prot.runJob = lambda *args, **kwargs: None
 
         with patch(
             "xmipp3.protocols.protocol_eliminate_empty_images.writeSetOfParticles",
         ) as mockWrite:
-            prot.eliminationStep(1)
+            prot.eliminationStep(1, [6, 7])
 
+        # 6 and 7 share the same creation second; both must be included.
+        self.assertEqual([6, 7], prepared['ids'])
         _, kwargs = mockWrite.call_args
-        self.assertEqual('id > 5', kwargs.get('where'))
+        self.assertNotIn('where', kwargs)
         self.assertEqual('id', kwargs.get('orderBy'))
 
     def testClassesSpecialBehavoirReturnsPendingCheckWithoutCommitting(self):
         # The classes variant has its own specialBehavoir (it also computes
-        # accept/reject decisions via rejectByPopulation). It must follow
-        # the same contract as the particles variant: return the pending
-        # checkpoint instead of committing it directly to self.check.
+        # accept/reject decisions via rejectByPopulation). There is no
+        # checkpoint any more: it must only decide, never publish or mark
+        # the batch as processed - that happens after the elimination job
+        # succeeds, from the persisted outputs.
         prot = self.newProtocol(XmippProtEliminateEmptyClasses)
-        prot.check = None
         prot.classesDict = None
 
         partSet = _FakePartsSet([
@@ -389,27 +448,57 @@ class TestXmippEliminateEmptyResume(BaseTest):
             _FakeCreationParticle(6, "2026-09-03 00:00:00"),
         ])
 
-        pendingCheck = prot.specialBehavoir(partSet)
+        self.assertIsNone(prot.specialBehavoir(partSet))
 
-        self.assertEqual(6, pendingCheck)
-        self.assertIsNone(
-            prot.check,
-            "specialBehavoir must not commit the checkpoint itself - "
-            "eliminationStep only commits it after the elimination job "
-            "succeeds.",
-        )
+        self.assertEqual(set(), prot._getPersistedProcessedIds())
+        self.assertFalse(hasattr(prot, 'outputAverages'))
         self.assertTrue(partSet.closed)
         self.assertEqual({5: ACCEPTED, 6: ACCEPTED}, prot.enableCls)
 
     def testCheckNewOutputCanFinishAfterResumeWithoutInputImages(self):
+        from pyworkflow.object import Set
+
+        class PersistedOutput(_FakeSet):
+            def enableAppend(self):
+                pass
+
+            def setStreamState(self, state):
+                self.streamState = state
+
+            def write(self):
+                pass
+
+            def copy(self, other, copyId=False):
+                pass
+
+        # After Resume no eliminationStep ran in this process, so there is
+        # no inputImages; closing the already persisted outputs must not
+        # need it.
         prot = self.newProtocol(XmippProtEliminateEmptyParticles)
+        _initStreamingState(prot)
+        prot.streamClosed = True
+        prot.lenPartsSet = 2
+        prot.outputParticles = PersistedOutput([1])
+        prot.eliminatedParticles = PersistedOutput([2])
+        prot._store = lambda *args, **kwargs: None
+        self.assertFalse(hasattr(prot, 'inputImages'))
+
+        prot._checkNewOutput()
+
+        self.assertTrue(prot.finished)
+        self.assertEqual(2, prot.outputSize)
+        self.assertEqual(Set.STREAM_CLOSED, prot.outputParticles.streamState)
+        self.assertEqual(Set.STREAM_CLOSED, prot.eliminatedParticles.streamState)
 
 
 class _FakeRep:
     _samplingRate = 1.5
 
     def clone(self):
-        return self
+        return _FakeRep()
+
+    def setObjId(self, objId):
+        self._objId = objId
 
 
 class _FakeClassItem:
@@ -452,6 +541,9 @@ class _FakeClassesSet:
         for i in ids:
             yield self._items[i]
 
+    def getSize(self):
+        return len(self._items)
+
     def isStreamClosed(self):
         return self._streamClosed
 
@@ -492,6 +584,9 @@ class TestXmippEliminateEmptyClassesPrepareImagesIncremental(BaseTest):
         setupTestProject(cls)
 
     def testPrepareImagesOnlyFetchesDeltaNotFullRescan(self):
+        # Each eliminationStep now hands prepareImages only its own batch
+        # items (read by exact id): prepareImages must not rescan the
+        # input, while classesDict still accumulates across batches.
         prot = self.newProtocol(XmippProtEliminateEmptyClasses)
         prot._store = lambda *args, **kwargs: None
         prot._createSetOfAverages = lambda suffix=None: _FakeAccumulator()
@@ -499,35 +594,31 @@ class TestXmippEliminateEmptyClassesPrepareImagesIncremental(BaseTest):
         items = [_FakeClassItem(1, 5), _FakeClassItem(2, 7), _FakeClassItem(3, 9)]
         fakeInSet = _FakeClassesSet(items)
         prot.getInput = lambda: fakeInSet
-        prot.check = None
 
-        partsSet1 = prot.prepareImages()
+        partsSet1 = prot.prepareImages(items, 1)
 
-        self.assertEqual([None], fakeInSet.iterCalls)
+        self.assertEqual([], fakeInSet.iterCalls)
         self.assertEqual(3, len(partsSet1))
         self.assertEqual({1: 5, 2: 7, 3: 9}, prot.classesDict)
 
-        # Simulate eliminationStep having advanced the checkpoint to id 3
-        # (the highest id included in round 1's write) - one more class,
-        # id 4, has also shown up in the input meanwhile.
-        prot.check = 3
-        fakeInSet2 = _FakeClassesSet(items + [_FakeClassItem(4, 11)])
+        # One more class, id 4, has shown up in the input meanwhile and is
+        # the whole of the second batch.
+        newItem = _FakeClassItem(4, 11)
+        fakeInSet2 = _FakeClassesSet(items + [newItem])
         prot.getInput = lambda: fakeInSet2
 
-        partsSet2 = prot.prepareImages()
+        partsSet2 = prot.prepareImages([newItem], 2)
 
         self.assertEqual(
-            ['id > 3'],
+            [],
             fakeInSet2.iterCalls,
-            "A later round must only query the delta above the checkpoint, "
-            "not rescan the whole input again.",
+            "A later batch must not rescan the whole input again.",
         )
-        self.assertIs(
-            partsSet1, partsSet2,
-            "inputImages must accumulate across rounds, not be rebuilt "
-            "from scratch.",
+        self.assertEqual(
+            1, len(partsSet2),
+            "A batch's working set holds only that batch's items.",
         )
-        self.assertEqual(4, len(partsSet2))
+        self.assertEqual(4, prot.lenPartsSet)
         self.assertEqual(
             {1: 5, 2: 7, 3: 9, 4: 11},
             prot.classesDict,
@@ -544,15 +635,75 @@ class TestXmippEliminateEmptyClassesPrepareImagesIncremental(BaseTest):
         class _FakeAveragesSet(_FakeClassesSet, SetOfImages):
             def __init__(self, items):
                 _FakeClassesSet.__init__(self, items)
+                # Set.__del__ reads it; the fake never opens a mapper.
+                self._mapper = None
 
         prot = self.newProtocol(XmippProtEliminateEmptyClasses)
         prot._store = lambda *args, **kwargs: None
         prot._createSetOfAverages = lambda suffix=None: _FakeAccumulator()
 
-        fakeInSet = _FakeAveragesSet([_FakeAveragesItem(1, 0)])
+        batchItems = [_FakeAveragesItem(1, 0)]
+        fakeInSet = _FakeAveragesSet(batchItems)
         prot.getInput = lambda: fakeInSet
-        prot.check = None
 
-        prot.prepareImages()
+        prot.prepareImages(batchItems, 1)
 
         self.assertIsNone(prot.classesDict)
+
+
+class TestXmippEliminateEmptyResumeWithoutSteps(BaseTest):
+    """A Resume can publish a batch finished before the stop: no elimination
+    step has run in that process, so nothing it prepares may be needed."""
+
+    @classmethod
+    def setUpClass(cls):
+        setupTestProject(cls)
+
+    def testANewOutputTakesItsInfoFromTheInput(self):
+        prot = self.newProtocol(XmippProtEliminateEmptyParticles)
+        inputSet = object()
+        prot.getInput = lambda: inputSet
+        copied = []
+
+        class NewOutput:
+            def copyInfo(self, other):
+                copied.append(other)
+
+        newOutput = NewOutput()
+        prot._loadOrCreateOutputSet = lambda outputName, SetClass, suffix='': (newOutput, True)
+
+        # It used to copy the info of self.inputImages, which only a step sets
+        self.assertFalse(hasattr(prot, 'inputImages'))
+        self.assertIs(prot._loadOutputSet(None, 'outputParticles'), newOutput)
+        self.assertEqual(copied, [inputSet])
+
+    def testAFinishedBatchGetsBackItsClassesAndTheirPopulationDecision(self):
+        prot = self.newProtocol(XmippProtEliminateEmptyClasses, usePopulation=True, minPopulation=50)
+        items = [_FakeClassItem(1, 100), _FakeClassItem(2, 100), _FakeClassItem(3, 10)]
+        inputSet = _FakeClassesSet(items)
+        inputSet.loadAllProperties = lambda: None
+        prot.getInput = lambda: inputSet
+        prot._loadLogicalSetItemsByIds = lambda inSet, ids: [inSet._items[i] for i in ids]
+
+        prot._ensureBatchClassInfo([1, 2, 3])
+
+        # Without it the batch's classes were never created (no classesDict)
+        # and the small class 3 was accepted (no decision)
+        self.assertEqual(prot.classesDict, {1: 100, 2: 100, 3: 10})
+        self.assertEqual(prot.enableCls, {1: 1, 2: 1, 3: 0})
+
+        # Known already (made by its step in this process): the input is not read again
+        prot._loadLogicalSetItemsByIds = lambda inSet, ids: self.fail("read again")
+        prot._ensureBatchClassInfo([1, 2, 3])
+
+    def testANewClassesOutputTakesTheRepresentativesSamplingRate(self):
+        prot = self.newProtocol(XmippProtEliminateEmptyClasses)
+        prot.getInput = lambda: _FakeClassesSet([_FakeClassItem(1, 5)])
+        copied = []
+
+        class NewOutput:
+            def copyAttributes(self, other, *names):
+                copied.append((other._samplingRate, names))
+
+        prot._copyOutputInfo(NewOutput())
+        self.assertEqual(copied, [(1.5, ('_samplingRate',))])

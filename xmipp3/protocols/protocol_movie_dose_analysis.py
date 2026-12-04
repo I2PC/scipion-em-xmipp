@@ -346,6 +346,13 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
         self.meanDoseById = {}
         self.meanDoseList = []
         self.medianDoseTemporal = []
+        # Movies whose dose is already in medianDoseTemporal: the window and the
+        # global median follow the acquisition order (ids), not the order in
+        # which parallel steps finish.
+        self._windowFedIds = set()
+        # Movies whose dose could not be measured: left out of the outputs so
+        # that Continue analyzes them again.
+        self._failedDoseIds = set()
         self.medianDifferences = []
         self.medianDifferenceIds = []
         self.meanGlobal = 0
@@ -484,6 +491,7 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
         self.meanDoseById = {movieId: mean for movieId, mean, _, _, _ in restored}
         self.meanDoseList = [mean for _, mean, _, _, _ in restored]
         self.medianDoseTemporal = list(self.meanDoseList)
+        self._windowFedIds = {movieId for movieId, _, _, _, _ in restored}
         self.medianDifferences = [diff for _, _, diff, _, _ in restored if diff is not None]
         self.medianDifferenceIds = [movieId for movieId, _, diff, _, _ in restored if diff is not None]
 
@@ -714,11 +722,55 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
 
         return newDone
 
+    def _getOrderedReadyIds(self, doneIds):
+        """ The movies in acquisition order (ids) up to the first one still
+        being processed: parallel steps finish out of order, and the dose
+        statistics must not take later movies before earlier ones. """
+        doneIds = set(doneIds)
+        processedIds = set(self.processedIds)
+        readyIds = []
+        for movieId in sorted(set(self.insertedIds).union(doneIds)):
+            if movieId not in doneIds and movieId not in processedIds:
+                break
+            readyIds.append(movieId)
+        return readyIds
+
     def _getReadyDoseSamples(self, doneIds, newDone=None):
-        if newDone is None:
-            newDone = self._getNewDoneIds(doneIds)
-        readyIds = set(doneIds).union(newDone)
-        return [self.meanDoseById[movieId] for movieId in sorted(readyIds) if movieId in self.meanDoseById]
+        # The first movies acquired, never the first ones to finish
+        return [self.meanDoseById[movieId] for movieId in self._getOrderedReadyIds(doneIds)
+                if movieId in self.meanDoseById]
+
+    def _feedDoseWindow(self, doneIds, lower, upper):
+        """ Add to the dose window, in acquisition order, the measured movies
+        up to the first one still being processed; every full window updates
+        the global median (experimental dose) and checks the faulty
+        percentage. Returns the acceptance interval, updated or not. """
+        window = self.window.get()
+        for movieId in self._getOrderedReadyIds(doneIds):
+            if movieId in self._windowFedIds or movieId not in self.stats:
+                continue
+            self._windowFedIds.add(movieId)
+            self.medianDoseTemporal.append(self.stats[movieId]['mean'])
+            if len(self.medianDoseTemporal) % window != 0:
+                continue
+            if self.usingExperimental:
+                # Update the median global
+                self.mu = np.median(self.medianDoseTemporal)
+                lower, upper = self.getLimitIntervals()
+                self.info('Updating median global to %f' % self.mu)
+
+            windowList = self.medianDoseTemporal[-window:]
+            percentage = (1 - (len([dose for dose in windowList
+                                    if lower <= dose <= upper]) / len(windowList))) * 100
+            self.info('The faulty percentage of this window is %f' % percentage)
+
+            if percentage > self.percentage_window.get():
+                message = ('Percentage of wrong dose in a window surpass the threshold: {}% > {}%'
+                           .format(percentage, self.percentage_window.get()))
+                self.info(message)
+                with open(self._getExtraPath('WARNING.TXT'), 'a') as f:
+                    f.write(message + ' \n')
+        return lower, upper
 
     def _hasEnoughDoseSamples(self):
         self._syncMeanDoseList()
@@ -769,6 +821,22 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
             self.finished = self.isStreamClosed and allDone == maxMicSize
             streamMode = Set.STREAM_CLOSED if self.finished else Set.STREAM_OPEN
 
+            # A movie whose dose could not be measured is left out of the
+            # outputs: published as discarded it would count as done, and
+            # Continue would never analyze it again.
+            failedNow = [movieId for movieId in newDone if movieId not in self.stats]
+            for movieId in failedNow:
+                if movieId not in self._failedDoseIds:
+                    self._failedDoseIds.add(movieId)
+                    self.error('The dose of movie with id %d could not be measured; it is left out '
+                               'and Continue analyzes it again.' % movieId)
+            failedIds = set(failedNow)
+            newDone = [movieId for movieId in newDone if movieId not in failedIds]
+
+            if self.finished and failedIds:
+                self.info('Movies left out because their dose could not be measured: %s'
+                          % sorted(failedIds))
+
             if not newDone:
                 # Nothing new remains to be published. In particular, the
                 # executor performs one final streaming check after all steps
@@ -790,6 +858,7 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
             self.debug('   streamMode: %s' % streamMode)
             # Find the acceptance intervals
             lower, upper = self.getLimitIntervals()
+            lower, upper = self._feedDoseWindow(doneListIds, lower, upper)
             self.info(f"Acceptance interval: ({lower:.4f}, {upper:.4f})")
             self.info(f"Global median: ({self.mu:.4f})")
 
@@ -825,7 +894,6 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
 
                     self.medianDifferences.append(diff_median)
                     self.medianDifferenceIds.append(movieId)
-                    self.medianDoseTemporal.append(mean)
                     self.info('Movie with id %d has a mean dose per frame of %f and a diff of %f percent'
                               %(movieId, mean, diff_median))
                     if lower <= mean <= upper:
@@ -834,30 +902,6 @@ class XmippProtMovieDoseAnalysis(XmippStreamingMoviesMixin, ProtStreamingBase, P
                     else:
                         self.info('discarded')
                         discardedMovies.append(newMovie)
-                else:
-                    setAttribute(newMovie, '_DOSE_ANALYSIS_FAILED', True)
-                    self.info('Movie with id %d could not be analyzed and was discarded' % movieId)
-                    discardedMovies.append(newMovie)
-
-                if movieId in self.stats and len(self.medianDifferences) % self.window.get() == 0:
-                        if self.usingExperimental:
-                            # Update the median global
-                            self.mu = np.median(self.medianDoseTemporal)
-                            lower, upper = self.getLimitIntervals()
-                            self.info('Updating median global to %f' %self.mu)
-
-                        windowList = self.medianDoseTemporal[-self.window.get():]
-                        percentage = (1 - (len([dose for dose in windowList
-                                          if lower <= dose <= upper]) / len(windowList)))*100
-                        self.info('The faulty percentage of this window is %f' %percentage)
-
-                        if percentage > self.percentage_window.get():
-                            with open(self._getExtraPath('WARNING.TXT'), 'a') as f:
-                                self.info('Percentage of wrong dose in a window surpass the threshold: {}% > {}%'
-                                          .format(percentage, self.percentage_window.get()))
-                                f.write('Percentage of wrong dose in a window surpass the threshold: {}% > {}% \n'
-                                        .format(percentage, self.percentage_window.get()))
-                                f.close()
 
                 if movieId in self.stats:
                     setAttribute(newMovie, '_GLOBAL_DOSE_PER_ANGSTROM2', self.mu)

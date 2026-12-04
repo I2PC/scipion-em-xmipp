@@ -27,6 +27,7 @@
 
 import json
 import os, sys
+import threading
 
 import pwem.emlib.metadata as md
 import pyworkflow.protocol.constants as cons
@@ -506,8 +507,15 @@ class XmippProtEliminateEmptyBase(XmippStreamingBase, ProtStreamingBase, ProtCla
             raise ValueError("Unknown EliminateEmpty output: %s" % outputName)
         outputSet, created = self._loadOrCreateOutputSet(outputName, SetClass, suffixByOutputName[outputName])
         if created:
-            outputSet.copyInfo(self.inputImages)
+            self._copyOutputInfo(outputSet)
         return outputSet
+
+    def _copyOutputInfo(self, outputSet):
+        """ The info (sampling rate...) of a new output, from the input. It
+        came from the images a step prepared: on a Resume that publishes a
+        batch finished before the stop, no step has run in this process, and
+        those images are shared by the steps running in parallel. """
+        outputSet.copyInfo(self.getInput())
 
     def _updateOutputSet(self, outputName, outputSet, state=Set.STREAM_OPEN):
         outputSet.setStreamState(state)
@@ -616,11 +624,13 @@ class XmippProtEliminateEmptyParticles(XmippProtEliminateEmptyBase):
         return self.inputParticles.get()
 
     def prepareImages(self, batchItems, batchIndex):
-        self.inputImages = self._createSetOfParticles("AUX%d" % batchIndex)
-        self.inputImages.copyInfo(self.getInput())
+        # Local to this step: the steps run in parallel
+        inputImages = self._createSetOfParticles("AUX%d" % batchIndex)
+        inputImages.copyInfo(self.getInput())
         for item in batchItems:
-            self.inputImages.append(item)
-        return self.inputImages
+            inputImages.append(item)
+        self.inputImages = inputImages
+        return inputImages
 
 
 
@@ -692,6 +702,7 @@ class XmippProtEliminateEmptyClasses(XmippProtEliminateEmptyBase):
     def createOutputs(self):
         streamMode = Set.STREAM_CLOSED if getattr(self, 'finished', False) else Set.STREAM_OPEN
         for batchIndex, batchIds in self._getReadyEliminationBatches():
+            self._ensureBatchClassInfo(batchIds)
             enableByOutput = {}
             # The metadata files are this batch's only way back: nothing is
             # deleted until every output of the batch, classes included, is
@@ -729,43 +740,99 @@ class XmippProtEliminateEmptyClasses(XmippProtEliminateEmptyBase):
             self.outputSize = len(self._getPersistedProcessedIds())
 
     # ------------- UTILS Fuctions ------------------------------------
+    def _classesLock(self):
+        # classesDict and enableCls are filled by the elimination steps, which
+        # run in parallel, and read by the streaming generator
+        lock = self.__dict__.get('_classesLockObj')
+        if lock is None:
+            lock = self.__dict__.setdefault('_classesLockObj', threading.Lock())
+        return lock
+
+    def _copyOutputInfo(self, outputSet):
+        inSet = self.getInput()
+        if isinstance(inSet, SetOfImages):
+            outputSet.copyInfo(inSet)
+            return
+        # Averages of classes: the sampling rate of their representatives
+        firstClass = inSet.getFirstItem()
+        if firstClass is not None:
+            outputSet.copyAttributes(firstClass.getRepresentative(), '_samplingRate')
+
     def prepareImages(self, batchItems, batchIndex):
         inSet = self.getInput()
         isImages = isinstance(inSet, SetOfImages)
-        self.inputImages = self._createSetOfAverages("AUX%d" % batchIndex)
-        self.inputImages.enableAppend()
-        self.classesDict = getattr(self, 'classesDict', {}) if not isImages else None
+        # Local to this step: the steps run in parallel
+        inputImages = self._createSetOfAverages("AUX%d" % batchIndex)
+        inputImages.enableAppend()
         if batchItems:
             firstRep = batchItems[0] if isImages else batchItems[0].getRepresentative()
-            self.inputImages.copyAttributes(firstRep, '_samplingRate')
+            inputImages.copyAttributes(firstRep, '_samplingRate')
+        sizes = {}
         for item in batchItems:
             image = item.clone() if isImages else item.getRepresentative().clone()
             if not isImages:
                 image.setObjId(item.getObjId())
-                self.classesDict[item.getObjId()] = item.getSize()
-            self.inputImages.append(image)
-        self.inputImages.copyAttributes(inSet, '_streamState')
-        self.streamClosed = self.inputImages.isStreamClosed()
+                sizes[item.getObjId()] = item.getSize()
+            inputImages.append(image)
+        with self._classesLock():
+            if isImages:
+                self.classesDict = None
+            else:
+                classesDict = dict(getattr(self, 'classesDict', None) or {})
+                classesDict.update(sizes)
+                self.classesDict = classesDict
+        inputImages.copyAttributes(inSet, '_streamState')
+        self.streamClosed = inputImages.isStreamClosed()
         self.lenPartsSet = inSet.getSize()
-        return self.inputImages
+        self.inputImages = inputImages
+        return inputImages
+
+    def _ensureBatchClassInfo(self, batchIds):
+        """ The population of the batch's classes and their decision. They are
+        made by its elimination step: a Resume that publishes a batch finished
+        before the stop has neither in this process, and its classes were not
+        created and its small classes were accepted. """
+        inSet = self.getInput()
+        if isinstance(inSet, SetOfImages):
+            return
+        with self._classesLock():
+            known = getattr(self, 'classesDict', None) or {}
+            missing = [clsId for clsId in batchIds if clsId not in known or clsId not in self.enableCls]
+        if not missing:
+            return
+        inSet.loadAllProperties()
+        items = self._loadLogicalSetItemsByIds(inSet, batchIds)
+        inSet.close()
+        with self._classesLock():
+            classesDict = dict(getattr(self, 'classesDict', None) or {})
+            classesDict.update({item.getObjId(): item.getSize() for item in items})
+            self.classesDict = classesDict
+        self.rejectByPopulation(batchIds)
 
     def rejectByPopulation(self, ids):
-        if self.usePopulation.get() and self.classesDict is not None:
-            sizeDict = {clsId: size for clsId, size
-                        in self.classesDict.items()
-                        if clsId in ids}
+        with self._classesLock():
+            classesDict = dict(self.classesDict) if getattr(self, 'classesDict', None) is not None else None
+            if self.usePopulation.get() and classesDict is not None:
+                sizeDict = {clsId: size for clsId, size
+                            in classesDict.items()
+                            if clsId in ids}
+                if not sizeDict:
+                    return
 
-            meanPop = sum(sizeDict.values())/len(sizeDict)
+                meanPop = sum(sizeDict.values())/len(sizeDict)
 
-            for clsId, size in sizeDict.items():
-                # minPopulation is normalized to 100% not to 1
-                decision = int(size*100 > meanPop * self.minPopulation.get())
-                self.enableCls[clsId] = ACCEPTED if decision else DISCARDED
-        else:
-            self.enableCls = dict.fromkeys(ids, ACCEPTED)
+                for clsId, size in sizeDict.items():
+                    # minPopulation is normalized to 100% not to 1
+                    decision = int(size*100 > meanPop * self.minPopulation.get())
+                    self.enableCls[clsId] = ACCEPTED if decision else DISCARDED
+            else:
+                # Every class of this batch, keeping the decisions of the others
+                self.enableCls.update(dict.fromkeys(ids, ACCEPTED))
 
     def createOutputClasses(self, suffix, streamingState, enableDict):
-        if not self.classesDict or not enableDict:
+        with self._classesLock():
+            hasClasses = bool(getattr(self, 'classesDict', None))
+        if not hasClasses or not enableDict:
             return
 
         outputName = '%sClasses' % suffix

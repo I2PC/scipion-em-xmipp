@@ -1258,13 +1258,17 @@ class TestMovieDoseAnalysisState(BaseTest):
         prot.processedIds = [3, 4]
         prot.meanDoseById = {3: 1.3, 4: 1.4}
 
-        self.assertEqual(prot._getNewDoneIds([]), [])
+        # A pending lower id no longer blocks finished higher ids (a stuck
+        # movie used to stall the whole run); they are reported right away.
+        self.assertEqual(prot._getNewDoneIds([]), [3, 4])
 
         prot.processedIds.extend([1, 2])
         prot.meanDoseById.update({1: 1.1, 2: 1.2})
         prot._syncMeanDoseList()
 
-        self.assertEqual(prot._getNewDoneIds([]), [1, 2, 3, 4])
+        # The late ones come in the next round, and the dose list is still
+        # kept in acquisition (id) order whatever the completion order.
+        self.assertEqual(prot._getNewDoneIds([3, 4]), [1, 2])
         self.assertEqual(prot.meanDoseList, [1.1, 1.2, 1.3, 1.4])
 
     def testOutOfOrderCompletionDoesNotTriggerInitialDoseSampling(self):
@@ -1575,9 +1579,12 @@ class TestMovieDoseAnalysisState(BaseTest):
         ):
             prot._checkNewOutput()
 
+        # The window is fed (in acquisition order) before the movies are
+        # judged: two movies with the same dose get the same verdict, with the
+        # updated median, instead of the first one being judged by the old one.
         self.assertEqual(prot.mu, 2.0)
-        self.assertEqual(accepted.ids, [2])
-        self.assertEqual(discarded.ids, [1])
+        self.assertEqual(accepted.ids, [1, 2])
+        self.assertEqual(discarded.ids, [])
 
 
     def testWindowMedianIgnoresFutureOutOfOrderMovies(self):
@@ -1616,9 +1623,13 @@ class TestMovieDoseAnalysisState(BaseTest):
         with patch('xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'):
             prot._checkNewOutput()
 
+        # Movies 4 and 5 finished before 3: they are published (nothing waits
+        # for 3), but only 1 and 2 entered the window, so the median stays 1.0
+        # and their dose of 100 is discarded against it.
         self.assertEqual(prot.mu, 1.0)
+        self.assertEqual(prot.medianDoseTemporal, [1.0, 1.0])
         self.assertEqual(accepted.ids, [1, 2])
-        self.assertEqual(discarded.ids, [])
+        self.assertEqual(discarded.ids, [4, 5])
 
     def testWindowBoundaryDoseIsNotCountedAsFaulty(self):
         from unittest.mock import patch
@@ -1661,7 +1672,7 @@ class TestMovieDoseAnalysisState(BaseTest):
         self.assertEqual(discarded.ids, [])
         openFile.assert_not_called()
 
-    def testFailedDoseMovieIsPersistedAsDiscarded(self):
+    def testFailedDoseMovieIsLeftOutForContinue(self):
         from unittest.mock import patch
 
         Movie = _DoseTestMovie
@@ -1683,7 +1694,7 @@ class TestMovieDoseAnalysisState(BaseTest):
         prot.isStreamClosed = False
         prot._doneIds = set()
         prot._hasEnoughDoseSamples = lambda: False
-        prot._getAllDoneIds = lambda: ([], 0, [], [])
+        prot._getAllDoneIds = lambda: (sorted(prot._doneIds), len(prot._doneIds), [], [])
         prot._getInputSize = lambda: 2
         prot._loadMoviesByIds = (
             lambda movieIds:
@@ -1706,21 +1717,67 @@ class TestMovieDoseAnalysisState(BaseTest):
             else discarded
         )
 
-        with patch(
-            'xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'
-        ) as setAttr:
+        errors = []
+        prot.error = errors.append
+
+        with patch('xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'):
+            prot._checkNewOutput()
+            # Reported once, not again on every check
             prot._checkNewOutput()
 
+        # Movie 2 could not be measured: not published as discarded (it would
+        # count as done and Continue would never analyze it again)
         self.assertEqual(accepted.ids, [1])
-        self.assertEqual(discarded.ids, [2])
-        self.assertTrue(
-            any(
-                call.args[0].getObjId() == 2
-                and call.args[1] == '_DOSE_ANALYSIS_FAILED'
-                and call.args[2] is True
-                for call in setAttr.call_args_list
-            )
-        )
+        self.assertEqual(discarded.ids, [])
+        self.assertNotIn(2, prot._doneIds)
+        self.assertEqual(prot._failedDoseIds, {2})
+        self.assertEqual(len([e for e in errors if 'id 2' in e]), 1)
+
+
+    def testAClosedStreamFinishesWithAFailedMovieLeftOut(self):
+        from unittest.mock import patch
+
+        # The failed movie is never published, so it must not keep the run
+        # waiting for it once everything else is done
+        prot = self.newProtocol(XmippProtMovieDoseAnalysis)
+        prot.mu = 1.0
+        prot.stats = {1: {'mean': 1.0, 'std': 0.0, 'min': 1.0, 'max': 1.0}}
+        prot.meanDoseList = [1.0]
+        prot.insertedIds = [1, 2]
+        prot.processedIds = [1, 2]
+        prot.framesRange = (1, 1, 1)
+        prot.isStreamClosed = True
+        prot._doneIds = set()
+        prot._hasEnoughDoseSamples = lambda: False
+        prot._getAllDoneIds = lambda: (sorted(prot._doneIds), len(prot._doneIds), [], [])
+        prot._getInputSize = lambda: 2
+        prot._loadMoviesByIds = lambda movieIds: {movieId: _DoseTestMovie(movieId) for movieId in movieIds}
+        prot._updateOutputSet = lambda *args, **kwargs: None
+        prot._registerDoneIds = lambda movieIds, accepted: prot._doneIds.update(movieIds)
+        prot._updateDosePlots = lambda *args, **kwargs: None
+        prot._store = lambda: None
+        prot.error = lambda message: None
+        accepted = _OrderedOutputSet()
+        prot._loadOutputSet = lambda setClass, baseName: accepted
+
+        class OutputStep:
+            status = 'waiting'
+
+            def isWaiting(self):
+                return self.status == 'waiting'
+
+            def setStatus(self, status):
+                self.status = status
+
+        outputStep = OutputStep()
+        prot._getFirstJoinStep = lambda: outputStep
+
+        with patch('xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'):
+            prot._checkNewOutput()
+
+        self.assertTrue(prot.finished)
+        self.assertEqual(accepted.ids, [1])
+        self.assertFalse(outputStep.isWaiting())
 
 
     def testAllFailedDoseMoviesFinishClosedStream(self):
@@ -1756,15 +1813,19 @@ class TestMovieDoseAnalysisState(BaseTest):
         discarded = OutputSet()
         prot._loadOutputSet = lambda setClass, baseName: discarded
 
+        # When every movie failed the run fails instead of publishing them
+        # as discarded: published they would count as done and Continue
+        # would never analyze them again.
         with patch(
             'xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'
         ):
-            prot._checkNewOutput()
+            with self.assertRaisesRegex(Exception, 'failed for every one'):
+                prot._checkNewOutput()
 
-        self.assertTrue(prot.finished)
+        self.assertFalse(prot.finished)
         self.assertFalse(hasattr(prot, 'mu'))
-        self.assertEqual(discarded.ids, [1, 2])
-        self.assertEqual(prot._doneIds, {1, 2})
+        self.assertEqual(discarded.ids, [])
+        self.assertEqual(prot._doneIds, set())
 
 
 
@@ -1807,9 +1868,12 @@ class TestMovieDoseAnalysisState(BaseTest):
         prot = self.newProtocol(XmippProtMovieDoseAnalysis)
         prot.mu = 1.0
         prot.usingExperimental = False
-        prot.stats = {1: {'mean': 1.0, 'std': 0.0, 'min': 1.0, 'max': 1.0}}
-        prot.meanDoseList = [1.0]
-        prot.meanDoseById = {1: 1.0}
+        # Movie 2 is discarded for its dose (a movie that could not be
+        # measured is not published at all)
+        prot.stats = {1: {'mean': 1.0, 'std': 0.0, 'min': 1.0, 'max': 1.0},
+                      2: {'mean': 5.0, 'std': 0.0, 'min': 5.0, 'max': 5.0}}
+        prot.meanDoseList = [1.0, 5.0]
+        prot.meanDoseById = {1: 1.0, 2: 5.0}
         prot.insertedIds = [1, 2]
         prot.processedIds = [1, 2]
         prot.medianDifferences = []
@@ -1841,16 +1905,36 @@ class TestMovieDoseAnalysisState(BaseTest):
 
         self.assertEqual(requestedOutputNames, ['outputMovies', 'outputMoviesDiscarded'])
 
-    def testPublishFailedMoviesRequestsLogicalDiscardedOutputName(self):
+    def testAFailedMovieRequestsNoOutput(self):
         from unittest.mock import patch
 
+        # A movie whose dose could not be measured is left out: no output is
+        # loaded or written for it (published as discarded, Continue would
+        # never analyze it again).
         Movie = _DoseTestMovie
         OutputSet = _OrderedOutputSet
         prot = self.newProtocol(XmippProtMovieDoseAnalysis)
+        prot.mu = 1.0
+        prot.usingExperimental = False
+        prot.stats = {1: {'mean': 1.0, 'std': 0.0, 'min': 1.0, 'max': 1.0}}
+        prot.meanDoseList = [1.0]
+        prot.meanDoseById = {1: 1.0}
+        prot.insertedIds = [1, 2]
+        prot.processedIds = [1, 2]
+        prot.medianDifferences = []
+        prot.medianDifferenceIds = []
+        prot.medianDoseTemporal = []
         prot.framesRange = (1, 1, 1)
+        prot.isStreamClosed = False
+        prot._doneIds = {1}
+        prot._hasEnoughDoseSamples = lambda: False
+        prot._getAllDoneIds = lambda: ([1], 1, [1], [])
+        prot._getInputSize = lambda: 2
         prot._loadMoviesByIds = lambda movieIds: {movieId: Movie(movieId) for movieId in movieIds}
         prot._updateOutputSet = lambda *args, **kwargs: None
-        prot._registerDoneIds = lambda *args, **kwargs: None
+        prot._registerDoneIds = lambda movieIds, accepted: prot._doneIds.update(movieIds)
+        prot._updateDosePlots = lambda *args, **kwargs: None
+        prot._store = lambda: None
         discarded = OutputSet()
         requestedOutputNames = []
 
@@ -1861,9 +1945,11 @@ class TestMovieDoseAnalysisState(BaseTest):
         prot._loadOutputSet = loadOutputSet
 
         with patch('xmipp3.protocols.protocol_movie_dose_analysis.setAttribute'):
-            prot._publishFailedMovies([1], 0)
+            prot._checkNewOutput()
 
-        self.assertEqual(requestedOutputNames, ['outputMoviesDiscarded'])
+        self.assertEqual(requestedOutputNames, [])
+        self.assertEqual(discarded.ids, [])
+        self.assertEqual(prot._failedDoseIds, {2})
 
 
     def testLoadLogicalSetReturnsOpenSet(self):
