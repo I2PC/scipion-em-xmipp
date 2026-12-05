@@ -43,9 +43,7 @@ from pwem.protocols import EMProtocol
 from pyworkflow.object import Pointer
 
 from xmipp3.convert import rowToAlignment, writeSetOfParticles
-from xmipp3.protocols.protocol_average_estimation_gmm import (
-    XmippProtAverageEstimationGmm,
-)
+from xmipp3.protocols.protocol_robust_averaging import XmippProtRobustAveraging
 
 PROJECTION_MATRIX = np.array(
     [[0, 0, 1, 1.5], [0, 1, 0, -2.5], [-1, 0, 0, 3.5], [0, 0, 0, 1]]
@@ -58,11 +56,11 @@ DEFOCUS = (15000.0, 13500.0, 23.0)
 PHASE_SHIFT = 0.25
 
 
-class TestAverageEstimationGmm(TestCase):
+class TestRobustAveraging(TestCase):
     def test_outputs_keep_original_particle_metadata_for_each_membership(self):
         with TemporaryDirectory() as tmpdir, ExitStack() as cleanup:
             root = Path(tmpdir)
-            protocol = XmippProtAverageEstimationGmm(gmmReweighting=False)
+            protocol = XmippProtRobustAveraging(gmmReweighting=False)
             protocol.setWorkingDir(str(root / "run"))
             protocol.makeWorkingDir()
 
@@ -181,7 +179,7 @@ class TestAverageEstimationGmm(TestCase):
             self.assertAlmostEqual(winner._xmippRobustWeightStandardized.get(), standardized)
 
 
-class TestAverageEstimationWithProjectionAlignment(TestCase):
+class TestRobustAveragingWithProjectionAlignment(TestCase):
     def setUp(self):
         tmpdir = TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
@@ -397,7 +395,7 @@ class TestAverageEstimationWithProjectionAlignment(TestCase):
         return particles
 
     def _prepareAveraging(self):
-        averaging = XmippProtAverageEstimationGmm()
+        averaging = XmippProtRobustAveraging()
         averaging.setWorkingDir(str(self.root / "averaging"))
         averaging.makeWorkingDir()
         averaging.inputClasses.set(self.source)
