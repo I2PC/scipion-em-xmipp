@@ -67,7 +67,7 @@ class EstimatorType(IntEnum):
         return self.name.lower()
 
 
-# Column names assigned by xmipp_robust_estimation_gmm
+# Column names assigned by xmipp_robust_averaging
 ROBUST_WEIGHT_COL = "wRobust"
 STD_ROBUST_WEIGHT_COL = "wRobustStd"
 GMM_WEIGHT_COL = "wRobustGmm"
@@ -243,9 +243,9 @@ def build_estimator_args(protocol) -> list[str]:
     return args
 
 
-class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
+class XmippProtRobustAveraging(ProtClassify2D, XmippProtocol):
     """
-    Improves class averages by using robust estimation. Different estimation
+    Computes robust class averages. Different estimation
     techniques can be chosen, including a Gaussian Mixture Model (GMM) on
     the distances of each particle to a given reference (the class average).
     When the input classes reference projection-aligned particles, the
@@ -254,7 +254,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
     are excluded from averages and kept in the outputs with zero weights.
     """
 
-    _label = "estimation_gmm"
+    _label = "robust averaging"
     _possibleOutputs = {
         "outputClasses_robust": SetOfClasses2D,
         "outputClasses_standard": SetOfClasses2D,
@@ -306,7 +306,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             IntParam,
             default=-1,
             label="Class ID",
-            help="Class to select for average estimation. "
+            help="Class to select for robust averaging. "
             "Zero or any negative value means the estimation "
             "will be applied to all classes",
             expertLevel=LEVEL_ADVANCED,
@@ -640,7 +640,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
 
     def preprocessStep(self):
         """
-        Preprocess all selected particles before average estimation.
+        Preprocess all selected particles before robust averaging.
 
         The particles are optionally CTF-corrected, collected into a single
         image stack, and transformed according to their stored 2D alignments.
@@ -722,7 +722,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
 
         args.extend(build_estimator_args(self))
 
-        self.runJob("xmipp_gmm_average_estimation", join(args), env=env, numberOfMpi=1)
+        self.runJob("xmipp_robust_averaging", join(args), env=env, numberOfMpi=1)
 
     def _readOutputWeights(self, weightColumns):
         """Return weights keyed by (item ID, class ID) and sorted fitted class IDs."""
@@ -768,7 +768,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
         )
         primaryIndex = weightColumns.index(primaryColumn)
 
-        # The estimation script writes averages following sorted class IDs
+        # The robust averaging command writes averages following sorted class IDs
         selectedIds = set(self._getSelectedClassIds())
         classIndex = {
             classId: index for index, classId in enumerate(fittedClassIds, start=1)
