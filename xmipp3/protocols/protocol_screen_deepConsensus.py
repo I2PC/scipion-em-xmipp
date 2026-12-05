@@ -2080,6 +2080,14 @@ class XmippProtScreenDeepConsensus(ProtParticlePicking, XmippProtocol):
       self.USING_INPUT_MICS = False
       return micSet
 
+    @staticmethod
+    def _inputName(pointer):
+        """ The run and output an input comes from, e.g. 'ctffind (outputCTF)'. """
+        source, extended = pointer.getObjValue(), pointer.getExtended()
+        if source is not None and extended and hasattr(source, 'getRunName'):
+            return "%s (%s)" % (source.getRunName(), extended)
+        return str(pointer.get().getNameId())
+
     def getPreProcParamsFromForm(self):
         mics_= self._getInputMicrographs()
         fnMic = mics_.getFirstItem().getFileName()
@@ -2087,8 +2095,10 @@ class XmippProtScreenDeepConsensus(ProtParticlePicking, XmippProtocol):
         pathToMics= os.path.split(fnMic)[0]
         pathToCtfs= "None"
 
+        # Inputs are recorded by name: asking a Set for its file makes some
+        # storages write a whole copy of it
         if not self.ignoreCTF.get():
-          pathToCtfs=  os.path.split(self.ctfRelations.get().getFileName())[0]
+          pathToCtfs= self._inputName(self.ctfRelations)
 
         paramsInfo={"mics_ignoreCTF": self.ignoreCTF.get(),
                     "mics_skipInvert": self.skipInvert.get(),
@@ -2097,7 +2107,7 @@ class XmippProtScreenDeepConsensus(ProtParticlePicking, XmippProtocol):
         self.waitFreeInputCoords()
         coordsNames=[]
         for inputCoords in self.inputCoordinates:
-          coordsNames.append( inputCoords.get().getFileName() )
+          coordsNames.append(self._inputName(inputCoords))
         self.USING_INPUT_COORDS = False
         coordsNames= tuple(sorted(coordsNames))
         paramsInfo["coords_pathCoords"]= coordsNames
