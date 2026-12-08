@@ -27,10 +27,12 @@
 # *
 # **************************************************************************
 
+import enum
 from os.path import basename
 from pyworkflow.protocol.params import PointerParam, BooleanParam, IntParam, FloatParam, EnumParam
 from pyworkflow.protocol.constants import LEVEL_ADVANCED
 from pwem import emlib
+from pwem.objects import SetOfParticles
 from pwem.protocols import EMProtocol
 from xmipp3.convert import writeSetOfParticles, readSetOfParticles
 from pyworkflow import PROD, UPDATED
@@ -38,6 +40,11 @@ from pyworkflow import PROD, UPDATED
 OUTPUT_MRCS = "output_particles.mrcs"
 OUTPUT_XMD = "output_particles.xmd"
 CITE = 'Fernandez-Gimenez2023a'
+
+
+class SubtractProjectionOutputs(enum.Enum):
+    outputParticles = SetOfParticles
+
 
 class XmippProtSubtractProjectionBase(EMProtocol):
     """ Helper class that contains some Protocol utilities methods
@@ -351,6 +358,7 @@ class XmippProtSubtractProjectionBase(EMProtocol):
     reference volume, correct CTF handling, and carefully designed masks.
     """
     _devStatus = PROD
+    _possibleOutputs = SubtractProjectionOutputs
 
     # --------------------------- DEFINE param functions --------------------------------------------
     @classmethod
@@ -404,7 +412,7 @@ class XmippProtSubtractProjectionBase(EMProtocol):
         form.addParam('nonNegative',
                       BooleanParam,
                       label="Ignore particles with negative beta0 or R2?: ",
-                      default=True,
+                      default=False,
                       expertLevel=LEVEL_ADVANCED,
                       help='Particles with negative beta0 or R2 will not appear in the output set as they are '
                            'considered bad particles. Moreover, negative betas will not contribute to mean beta if '
@@ -446,8 +454,9 @@ class XmippProtSubtractProjectionBase(EMProtocol):
                            extraLabels=[emlib.MDL_SUBTRACTION_R2,
                                         emlib.MDL_SUBTRACTION_BETA0,
                                         emlib.MDL_SUBTRACTION_BETA1,
-                                        emlib.MDL_SUBTRACTION_B])
-        self._defineOutputs(outputParticles=outputSet)
+                                        emlib.MDL_SUBTRACTION_B,
+                                        emlib.MDL_IMAGE_ORIGINAL])
+        self._defineOutputs(**{SubtractProjectionOutputs.outputParticles.name: outputSet})
         self._defineSourceRelation(inputSet, outputSet)
 
 
@@ -499,7 +508,7 @@ class XmippProtSubtractProjection(XmippProtSubtractProjectionBase):
         if fnVol.endswith('.mrc'):
             fnVol += ':mrc'
         args = '-i %s --ref %s -o %s --sampling %f --max_resolution %f --padding %f ' \
-               '--sigma %d --save %s --save_metadata_stack %s --keep_input_columns ' % \
+               '--sigma %d --save %s --save_metadata_stack %s --keep_input_columns --track_origin ' % \
                (self._getExtraPath(self.INPUT_PARTICLES), fnVol, self._getExtraPath(OUTPUT_MRCS),
                 vol.getSamplingRate(), self.resol.get(), self.pad.get(), self.sigma.get(),
                 self._getExtraPath(), self._getExtraPath(OUTPUT_XMD))
@@ -602,7 +611,7 @@ class XmippProtBoostParticles(XmippProtSubtractProjectionBase):
         if fnVol.endswith('.mrc'):
             fnVol += ':mrc'
         args = '-i %s --ref %s -o %s --sampling %f --max_resolution %f --padding %f --sigma %d ' \
-               '--cirmaskrad %d --boost --save %s --save_metadata_stack %s --keep_input_columns '\
+               '--cirmaskrad %d --boost --save %s --save_metadata_stack %s --keep_input_columns --track_origin '\
                % (self._getExtraPath(self.INPUT_PARTICLES), fnVol, self._getExtraPath(OUTPUT_MRCS),
                   vol.getSamplingRate(), self.resol.get(), self.pad.get(), self.sigma.get(),
                   self.cirmaskrad.get(), self._getExtraPath(), self._getExtraPath(OUTPUT_XMD))
