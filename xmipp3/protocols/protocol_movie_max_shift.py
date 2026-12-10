@@ -42,6 +42,7 @@ from pwem.protocols import ProtProcessMovies
 from pwem.objects import SetOfMicrographs, SetOfMovies
 
 from xmipp3.protocols.protocol_streaming_base import XmippStreamingBase
+from xmipp3.protocols.monitor_limits import MonitorLimitsMixin, limitValue
 
 
 OUTPUT_MICS = "outputMicrographs"
@@ -52,7 +53,7 @@ OUTPUT_MICS_DW = "outputMicrographsDoseWeighted"
 OUTPUT_MICS_DW_DISCARDED = "outputMicrographsDoseWeightedDiscarded"
 
 
-class XmippProtMovieMaxShift(XmippStreamingBase, ProtStreamingBase, ProtProcessMovies):
+class XmippProtMovieMaxShift(MonitorLimitsMixin, XmippStreamingBase, ProtStreamingBase, ProtProcessMovies):
     """
     Protocol to make an automatic rejection of those movies whose
     frames move more than a given threshold.
@@ -356,6 +357,8 @@ class XmippProtMovieMaxShift(XmippStreamingBase, ProtStreamingBase, ProtProcessM
             if self._streamingMustStop():
                 break
 
+            # Limits a monitor changed while this runs judge the movies from now on
+            self._applyMonitorLimits()
             self._checkNewInput()
             self._checkNewOutput()
 
@@ -380,6 +383,30 @@ class XmippProtMovieMaxShift(XmippStreamingBase, ProtStreamingBase, ProtProcessM
 
     def createOutputStep(self):
         self._closeOutputSet()
+
+    def _setMonitorLimits(self, limits):
+        """ The monitor's drift limits, in A: the largest shift between two frames and the whole path of
+        the movie. As the monitor, a movie past either of them is rejected; None means no limit. """
+        if 'maxFrameShift' not in limits and 'maxTotalDrift' not in limits:
+            return []
+        frame = limitValue(limits, 'maxFrameShift')
+        whole = limitValue(limits, 'maxTotalDrift')
+        if frame is None and whole is None:
+            # Nothing to reject for: no movie goes past these
+            self.rejType.set(self.REJ_OR)
+            self.maxFrameShift.set(1000000)
+            self.maxMovieShift.set(1000000)
+        elif frame is None:
+            self.rejType.set(self.REJ_MOVIE)
+            self.maxMovieShift.set(whole)
+        elif whole is None:
+            self.rejType.set(self.REJ_FRAME)
+            self.maxFrameShift.set(frame)
+        else:
+            self.rejType.set(self.REJ_OR)
+            self.maxFrameShift.set(frame)
+            self.maxMovieShift.set(whole)
+        return [self.rejType, self.maxFrameShift, self.maxMovieShift]
 
     def _loadMicAssociatedInputSet(self):
         """Load the micrograph Set associated with the input movies."""
