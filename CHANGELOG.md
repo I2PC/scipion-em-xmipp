@@ -12,6 +12,8 @@
 - More scipion-em-xmipp
     - Streaming no longer depends on the database backend (shared streaming lifecycle, logical sets, outputs read from the persisted sets instead of DONE files)
     - Regression tests for streaming and resume of every migrated protocol
+    - Adaptations to the new xmipp3 environment 
+
 
 ## Release 29.0.1
 - More scipion-em-xmipp
