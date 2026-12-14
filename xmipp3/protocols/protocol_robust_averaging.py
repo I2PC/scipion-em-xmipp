@@ -749,7 +749,8 @@ class XmippProtRobustAveraging(ProtClassify2D, XmippProtocol):
                     f"Duplicated pair itemId={ids[0]}, classId={ids[1]} in "
                     "robust averaging output metadata."
                 )
-            weightsById[ids] = weights
+            # Xmipp can return weight columns as strings. Read them as floats
+            weightsById[ids] = tuple(float(weight) for weight in weights)
             fittedClassIds.add(ids[1])
 
         return weightsById, sorted(fittedClassIds)

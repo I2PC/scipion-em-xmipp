@@ -257,6 +257,21 @@ class TestRobustAveragingWithProjectionAlignment(TestCase):
             rowToAlignment(row, ALIGN_PROJ).getMatrix(), PROJECTION_MATRIX, atol=1e-12
         )
 
+    def test_gmm_weights_in_scientific_notation_are_compared_numerically(self):
+        averaging = self._prepareAveraging()
+        Path(averaging._getOutputStarPath()).write_text(
+            "data_\n\nloop_\n_itemId\n_ref\n_wRobust\n_wRobustStd\n_wRobustGmm\n"
+            "42 1 0.8 0.75 2e-05\n42 3 0.6 0.5 0.1\n59 1 0.5 -0.75 0.2\n"
+        )
+        with patch.object(averaging, "_defineSourceRelation"):
+            averaging.createOutputStep()
+
+        for _, output in averaging.iterOutputAttributes():
+            self.addCleanup(output.close)
+        winner = averaging.outputParticles[42]
+        self.assertEqual(winner.getClassId(), 3)
+        self.assertAlmostEqual(winner._xmippRobustWeightGmm.get(), 0.1)
+
     def test_ctf_correction_reuses_images_and_preserves_membership_alignment(self):
         averaging = self._prepareAveraging()
         averaging.convertInputStep()
