@@ -114,12 +114,11 @@ class TestConeGrouping(TestCase):
             "42 1 90 2.5 -1.25 0\n"
         )
 
+        inputParticlesId = self.grouping.inputParticles.getUniqueId()
+        groupingArgs = self.grouping._getGroupingArgs()
         with patch.object(self.grouping, "_createSetOfClasses2D") as createClasses:
             with self.assertRaisesRegex(RuntimeError, "no membership for input itemId=59"):
-                self.grouping.createOutputStep(
-                    self.grouping.inputParticles.getUniqueId(),
-                    self.grouping._getGroupingArgs(),
-                )
+                self.grouping.createOutputStep(inputParticlesId, groupingArgs)
         createClasses.assert_not_called()
 
     def test_grouping_requires_valid_mode_and_nonblank_symmetry(self):
