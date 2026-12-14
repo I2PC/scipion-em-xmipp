@@ -826,33 +826,9 @@ class XmippProtRobustAveraging(ProtClassify2D, XmippProtocol):
             robustClasses.update(robustClass)
             standardClasses.update(standardClass)
 
-        outputParticles = self._createSetOfParticles()
-        outputParticles.copyInfo(sourceParticles)
-        if sourceParticles.hasAlignmentProj():
-            # Class members carry 2D transforms for averaging. Use the source
-            # particles for reconstruction and copy the winning class weights.
-            outputParticles.setAlignmentProj()
-            for particle in sourceParticles:
-                winner = winnersById.get(particle.getObjId(), None)
-                if winner is None:
-                    continue
-                if not particle.hasTransform():
-                    raise RuntimeError(
-                        f"Source particle itemId={particle.getObjId()} is missing "
-                        "its projection transform."
-                    )
-                weighted, _ = self._getParticleWithWeight(
-                    weightsById,
-                    weightAttributes,
-                    exclusions,
-                    winner.getClassId(),
-                    particle,
-                )
-                outputParticles.append(weighted)
-        else:
-            outputParticles.setAlignment2D()
-            for winner in winnersById.values():
-                outputParticles.append(winner)
+        outputParticles = self._createWeightedOutputParticles(
+            sourceParticles, winnersById, weightsById, weightAttributes, exclusions
+        )
 
         self._warnExclusions(exclusions)
         robustClasses.write()
@@ -867,6 +843,36 @@ class XmippProtRobustAveraging(ProtClassify2D, XmippProtocol):
         self._defineSourceRelation(self.inputClasses, robustClasses)
         self._defineSourceRelation(self.inputClasses, standardClasses)
         self._defineSourceRelation(self.inputClasses, outputParticles)
+
+    def _createWeightedOutputParticles(
+        self, sourceParticles, winnersById, weightsById, weightAttributes, exclusions
+    ) -> SetOfParticles:
+        """Build the particle set using the winning membership for each particle."""
+        outputParticles = self._createSetOfParticles()
+        outputParticles.copyInfo(sourceParticles)
+        if not sourceParticles.hasAlignmentProj():
+            outputParticles.setAlignment2D()
+            for winner in winnersById.values():
+                outputParticles.append(winner)
+            return outputParticles
+
+        # Class members carry 2D transforms for averaging. Use the source
+        # particles for reconstruction and copy the winning class weights.
+        outputParticles.setAlignmentProj()
+        for particle in sourceParticles:
+            itemId = particle.getObjId()
+            winner = winnersById.get(itemId)
+            if winner is None:
+                continue
+            if not particle.hasTransform():
+                raise RuntimeError(
+                    f"Source particle itemId={itemId} is missing its projection transform."
+                )
+            weighted, _ = self._getParticleWithWeight(
+                weightsById, weightAttributes, exclusions, winner.getClassId(), particle
+            )
+            outputParticles.append(weighted)
+        return outputParticles
 
     def _getParticleWithWeight(
         self,
