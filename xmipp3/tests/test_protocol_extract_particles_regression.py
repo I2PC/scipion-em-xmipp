@@ -532,3 +532,40 @@ class TestXmippExtractParticlesFinalizationRegression(unittest.TestCase):
         protocol._checkNewOutput.assert_not_called()
         protocol._insertFunctionStep.assert_called_once()
 
+
+
+class TestXmippExtractFillsAmplitudeContrast(unittest.TestCase):
+    """ A micrograph whose acquisition lost the amplitude contrast must not reach the phase flip CTF file as None. """
+
+    @staticmethod
+    def _mic(amplitudeContrast):
+        from pwem.objects import Acquisition, Micrograph
+        mic = Micrograph()
+        mic.setAcquisition(Acquisition(amplitudeContrast=amplitudeContrast))
+        return mic
+
+    def _fill(self, mic, ctfMics=None):
+        from types import SimpleNamespace
+        harness = SimpleNamespace(ctfRelations=SimpleNamespace(hasValue=lambda: ctfMics is not None,
+                                                               get=lambda: SimpleNamespace(getMicrographs=lambda: ctfMics)))
+        extract_particles.XmippProtExtractParticles._fillAmplitudeContrast(harness, mic)
+        return mic.getAcquisition().getAmplitudeContrast()
+
+    def _withCtf(self, mic, ctfMic):
+        from pwem.objects import CTFModel
+        ctf = CTFModel()
+        ctf.setMicrograph(ctfMic)
+        mic.setCTF(ctf)
+        return mic
+
+    def testTakenFromTheMicrographOfItsCTF(self):
+        self.assertAlmostEqual(self._fill(self._withCtf(self._mic(None), self._mic(0.07))), 0.07)
+
+    def testTakenFromTheCTFSetMicrographsWhenItsCTFMicrographLacksItToo(self):
+        from types import SimpleNamespace
+        ctfMics = SimpleNamespace(getAcquisition=lambda: self._mic(None).getAcquisition(),
+                                  getFirstItem=lambda: self._mic(0.1))
+        self.assertAlmostEqual(self._fill(self._withCtf(self._mic(None), self._mic(None)), ctfMics), 0.1)
+
+    def testAValueAlreadyThereIsKept(self):
+        self.assertAlmostEqual(self._fill(self._withCtf(self._mic(0.15), self._mic(0.07))), 0.15)

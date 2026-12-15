@@ -6643,3 +6643,37 @@ class TestXmippEmptyOutputOnContinue(unittest.TestCase):
 
         with self.assertRaises(Exception):
             protocol._getKnownPersistedOutputIds('outputCTF')
+
+
+class TestXmippStepsStoredFromTheMainThread(unittest.TestCase):
+    """ The steps generator thread must not rewrite the steps file while the executor writes it from the main
+    thread: that broke runs with "Recursive use of cursors not allowed" / "no such table: Objects". """
+
+    def _protocol(self):
+        from pyworkflow.protocol import ProtStreamingBase
+
+        class _Streaming(XmippStreamingBase, ProtStreamingBase):
+            pass
+
+        return _Streaming()
+
+    def testFromTheGeneratorThreadTheStepsAreLeftToTheStepsCheck(self):
+        import threading
+        from unittest import mock
+        from pyworkflow.protocol import Protocol
+        protocol = self._protocol()
+        protocol._newSteps = False
+        with mock.patch.object(Protocol, 'updateSteps') as stored:
+            thread = threading.Thread(target=protocol.updateSteps)
+            thread.start()
+            thread.join()
+        stored.assert_not_called()
+        self.assertTrue(protocol._newSteps)
+
+    def testFromTheMainThreadTheStepsAreStored(self):
+        from unittest import mock
+        from pyworkflow.protocol import Protocol
+        protocol = self._protocol()
+        with mock.patch.object(Protocol, 'updateSteps') as stored:
+            protocol.updateSteps()
+        stored.assert_called_once()

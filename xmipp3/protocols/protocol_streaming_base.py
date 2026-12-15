@@ -1,5 +1,6 @@
 import json
 from pyworkflow.protocol import ProtStreamingBase
+import threading
 import time
 import os
 
@@ -12,6 +13,22 @@ from pwem.objects import Acquisition, Movie, MovieAlignment
 
 class XmippStreamingBase:
     """Backend-agnostic helpers for Xmipp streaming protocols."""
+
+    def updateSteps(self):
+        """Store the steps list, but only from the main thread.
+
+        The thread executor writes the steps file from the main thread when a
+        step starts or ends. A steps generator running in its own thread that
+        rewrote the same file at the same time broke it (sqlite "Recursive use
+        of cursors not allowed", "no such table: Objects") and failed the run.
+        From the generator, the new steps are left to ProtStreamingBase's
+        _stepsCheck, which stores them from the main thread.
+        """
+        if (isinstance(self, ProtStreamingBase)
+                and threading.current_thread() is not threading.main_thread()):
+            self._newSteps = True
+            return
+        super().updateSteps()
 
     def _streamingMustStop(self):
         """True when the generator has to abandon its polling loop.
@@ -374,7 +391,7 @@ class XmippStreamingBase:
                                factoryArgs=()):
         outputSet = getattr(self, outputName, None)
         if outputSet is not None:
-            self._loadOutputProperties(outputSet)
+            XmippStreamingBase._loadOutputProperties(outputSet)
 
             enableAppend = getattr(outputSet, "enableAppend", None)
             if callable(enableAppend):
@@ -395,7 +412,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return set()
 
-        self._loadOutputProperties(outputSet)
+        XmippStreamingBase._loadOutputProperties(outputSet)
 
         return self._getOutputIds(outputSet)
 
@@ -405,7 +422,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return 0
 
-        self._loadOutputProperties(outputSet)
+        XmippStreamingBase._loadOutputProperties(outputSet)
 
         getSize = getattr(outputSet, 'getSize', None)
         if callable(getSize):
@@ -447,7 +464,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return set()
 
-        self._loadOutputProperties(outputSet)
+        XmippStreamingBase._loadOutputProperties(outputSet)
 
         persistedIds = XmippStreamingBase._selectLogicalSetItemsByIds(
             outputSet, candidateIds, prepareItem=lambda item: item.getObjId(),
