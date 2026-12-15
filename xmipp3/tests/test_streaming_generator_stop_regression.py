@@ -85,6 +85,10 @@ class _GeneratorHarness(XmippStreamingBase):
     def createOutputStep(self):
         pass
 
+    def _applyMonitorLimits(self):
+        # The filters read the limits a monitor changed on each round
+        return False
+
     def _insertFunctionStep(self, *args, **kwargs):
         # The generator inserts its final step once the loop is over; the
         # harness must let that happen so the thread ends cleanly and the

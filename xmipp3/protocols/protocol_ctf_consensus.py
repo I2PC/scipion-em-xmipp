@@ -48,6 +48,7 @@ from pyworkflow import BETA, UPDATED, NEW, PROD
 from pwem import emlib
 from xmipp3.convert import ctfModelToRow, micrographToRow, ALIGN_NONE, setXmippAttribute, getScipionObj
 from xmipp3.protocols.protocol_streaming_base import XmippStreamingBase
+from xmipp3.protocols.monitor_limits import MonitorLimitsMixin, limitValue
 
 ACCEPTED = 'Accepted'
 DISCARDED = 'Discarded'
@@ -59,7 +60,7 @@ OUTPUT_MICS = "outputMicrographs"
 OUTPUT_CTF_DISCARDED = "outputCTFDiscarded"
 OUTPUT_MICS_DISCARDED = "outputMicrographsDiscarded"
 
-class XmippProtCTFConsensus(XmippStreamingBase, ProtStreamingBase, ProtCTFMicrographs):
+class XmippProtCTFConsensus(MonitorLimitsMixin, XmippStreamingBase, ProtStreamingBase, ProtCTFMicrographs):
     """
     Protocol to make a selection of meaningful CTFs in basis of the defocus
     values, the astigmatism, the resolution, other Xmipp parameters, and
@@ -426,6 +427,8 @@ class XmippProtCTFConsensus(XmippStreamingBase, ProtStreamingBase, ProtCTFMicrog
             if self._streamingMustStop():
                 break
 
+            # Limits a monitor changed while this runs judge the CTFs from now on
+            self._applyMonitorLimits()
             self._checkNewInput()
             self._checkNewOutput()
 
@@ -1419,6 +1422,32 @@ class XmippProtCTFConsensus(XmippStreamingBase, ProtStreamingBase, ProtCTFMicrog
             return True
         else:
             return False
+
+    def _setMonitorLimits(self, limits):
+        """ The monitor's CTF limits: the defocus range (on both defocus U and V), the astigmatism
+        (|defocus U - defocus V|) and the resolution of the fit, all in A. None turns that selection off. """
+        changed = []
+        if 'minDefocus' in limits or 'maxDefocus' in limits:
+            minDef = limitValue(limits, 'minDefocus')
+            maxDef = limitValue(limits, 'maxDefocus')
+            self.useDefocus.set(minDef is not None or maxDef is not None)
+            # One side without limit: the same open ends the selection uses when it is off
+            self.minDefocus.set(minDef if minDef is not None else 0)
+            self.maxDefocus.set(maxDef if maxDef is not None else 1000000)
+            changed += [self.useDefocus, self.minDefocus, self.maxDefocus]
+        if 'maxAstigmatism' in limits:
+            astig = limitValue(limits, 'maxAstigmatism')
+            self.useAstigmatism.set(astig is not None)
+            if astig is not None:
+                self.astigmatism.set(astig)
+            changed += [self.useAstigmatism, self.astigmatism]
+        if 'maxResolution' in limits:
+            resol = limitValue(limits, 'maxResolution')
+            self.useResolution.set(resol is not None)
+            if resol is not None:
+                self.resolution.set(resol)
+            changed += [self.useResolution, self.resolution]
+        return changed
 
     def _getDefociValues(self):
         if not self.useDefocus:

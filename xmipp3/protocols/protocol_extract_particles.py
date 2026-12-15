@@ -778,6 +778,25 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
 
         return micDict
 
+    def _fillAmplitudeContrast(self, mic):
+        """ Some micrograph sets lose the amplitude contrast of their acquisition: it would reach the CTF file of the
+        phase flip as None and the extraction of that micrograph would fail. Take it from the micrograph its CTF was
+        estimated on, or else from the micrographs of the CTF set. """
+        acquisition = mic.getAcquisition()
+        if acquisition is None or acquisition.getAmplitudeContrast() is not None:
+            return
+        ctf = mic.getCTF()
+        sources = [getattr(ctf, 'getMicrograph', lambda: None)()]
+        ctfMics = self.ctfRelations.get().getMicrographs() if self.ctfRelations.hasValue() else None
+        if ctfMics is not None:
+            sources += [ctfMics, ctfMics.getFirstItem()]
+        for source in sources:
+            sourceAcquisition = source.getAcquisition() if source is not None else None
+            value = sourceAcquisition.getAmplitudeContrast() if sourceAcquisition is not None else None
+            if value is not None:
+                acquisition.setAmplitudeContrast(value)
+                return
+
     def _areAllMicsProcessed(self):
         """
         This condition determines if the processing is complete when all the
@@ -926,6 +945,7 @@ class XmippProtExtractParticles(XmippStreamingBase, ProtStreamingBase, ProtExtra
                 # to perform the phase flip on the micrograph
                 fnCTF = self._getTmpPath("%s.ctfParam" % baseMicName)
                 micTmpFiles.append(fnCTF)
+                self._fillAmplitudeContrast(mic)
                 micrographToCTFParam(mic, fnCTF)
                 # Insert step to flip micrograph
                 if self.doFlip:

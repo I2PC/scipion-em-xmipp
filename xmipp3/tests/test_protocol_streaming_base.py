@@ -6612,3 +6612,68 @@ class TestTerminalInconsistencyDoesNotHangForever(unittest.TestCase):
             _, consistent = harness.poll(inputSet)
 
         self.assertTrue(consistent)
+
+
+class _OutputWithoutTable:
+    """An output created when every item failed: classic Scipion left its file without any table."""
+
+    def __init__(self, size):
+        self.size = size
+
+    def loadAllProperties(self):
+        raise Exception("no such table: Properties")
+
+    def getSize(self):
+        return self.size
+
+
+class _ProtocolWithOutput(XmippStreamingBase):
+    def __init__(self, output):
+        self.outputCTF = output
+
+
+class TestXmippEmptyOutputOnContinue(unittest.TestCase):
+    def testAnEmptyOutputLeftWithoutTableHasPublishedNothing(self):
+        protocol = _ProtocolWithOutput(_OutputWithoutTable(0))
+
+        self.assertEqual(protocol._getKnownPersistedOutputIds('outputCTF'), set())
+
+    def testAnOutputWithItemsThatCannotBeReadStillFails(self):
+        protocol = _ProtocolWithOutput(_OutputWithoutTable(3))
+
+        with self.assertRaises(Exception):
+            protocol._getKnownPersistedOutputIds('outputCTF')
+
+
+class TestXmippStepsStoredFromTheMainThread(unittest.TestCase):
+    """ The steps generator thread must not rewrite the steps file while the executor writes it from the main
+    thread: that broke runs with "Recursive use of cursors not allowed" / "no such table: Objects". """
+
+    def _protocol(self):
+        from pyworkflow.protocol import ProtStreamingBase
+
+        class _Streaming(XmippStreamingBase, ProtStreamingBase):
+            pass
+
+        return _Streaming()
+
+    def testFromTheGeneratorThreadTheStepsAreLeftToTheStepsCheck(self):
+        import threading
+        from unittest import mock
+        from pyworkflow.protocol import Protocol
+        protocol = self._protocol()
+        protocol._newSteps = False
+        with mock.patch.object(Protocol, 'updateSteps') as stored:
+            thread = threading.Thread(target=protocol.updateSteps)
+            thread.start()
+            thread.join()
+        stored.assert_not_called()
+        self.assertTrue(protocol._newSteps)
+
+    def testFromTheMainThreadTheStepsAreStored(self):
+        from unittest import mock
+        from pyworkflow.protocol import Protocol
+        protocol = self._protocol()
+        with mock.patch.object(Protocol, 'updateSteps') as stored:
+            protocol.updateSteps()
+        stored.assert_called_once()
