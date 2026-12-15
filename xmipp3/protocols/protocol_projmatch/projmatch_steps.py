@@ -38,6 +38,7 @@ from pwem.objects import Volume, SetOfClasses3D
 from pyworkflow.utils import getMemoryAvailable, removeExt, cleanPath, makePath, copyFile
 
 from pwem import emlib
+from xmipp3 import base as xmippBase  # isMdEmpty: from the binding, not in emlib
 from xmipp3.convert import createClassesFromImages, convertToMrc
 
 ctfBlockName = 'ctfGroup'
@@ -448,7 +449,7 @@ def insertAngularClassAverageStep(self, iterN, refN, **kwargs):
     projLibraryDoc = self._getFileName('projectLibraryDoc', iter=iterN, ref=refN)
     outClasses = self._getFileName('outClasses', iter=iterN, ref=refN)
     # FIXME: Why is necessary ask if docFileInputAngles is empty. check if is a validation step
-#     if emlib.isMdEmpty(docFileInputAngles):
+#     if xmippBase.isMdEmpty(docFileInputAngles):
 #         print("Empty metadata file: %s" % docFileInputAngles)
 #         return
     
@@ -577,7 +578,7 @@ def runReconstructionStep(self, iterN, refN, program, method, args, suffix, **kw
         if self.useGpu.get():
             args += ' --thr %d' % threads
     
-    if emlib.isMdEmpty(mdFn):
+    if xmippBase.isMdEmpty(mdFn):
         img = emlib.Image()
         img.read(maskFn)
         #(x,y,z,n) = img.getDimensions()

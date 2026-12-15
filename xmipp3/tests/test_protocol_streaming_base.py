@@ -6612,3 +6612,34 @@ class TestTerminalInconsistencyDoesNotHangForever(unittest.TestCase):
             _, consistent = harness.poll(inputSet)
 
         self.assertTrue(consistent)
+
+
+class _OutputWithoutTable:
+    """An output created when every item failed: classic Scipion left its file without any table."""
+
+    def __init__(self, size):
+        self.size = size
+
+    def loadAllProperties(self):
+        raise Exception("no such table: Properties")
+
+    def getSize(self):
+        return self.size
+
+
+class _ProtocolWithOutput(XmippStreamingBase):
+    def __init__(self, output):
+        self.outputCTF = output
+
+
+class TestXmippEmptyOutputOnContinue(unittest.TestCase):
+    def testAnEmptyOutputLeftWithoutTableHasPublishedNothing(self):
+        protocol = _ProtocolWithOutput(_OutputWithoutTable(0))
+
+        self.assertEqual(protocol._getKnownPersistedOutputIds('outputCTF'), set())
+
+    def testAnOutputWithItemsThatCannotBeReadStillFails(self):
+        protocol = _ProtocolWithOutput(_OutputWithoutTable(3))
+
+        with self.assertRaises(Exception):
+            protocol._getKnownPersistedOutputIds('outputCTF')

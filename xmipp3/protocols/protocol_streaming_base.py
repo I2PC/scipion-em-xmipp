@@ -340,6 +340,22 @@ class XmippStreamingBase:
         return items
 
     @staticmethod
+    def _loadOutputProperties(outputSet):
+        """Load an output's stored properties. An output created when every
+        item had failed holds nothing, and in classic Scipion its file was
+        left without any table: there is nothing to load then."""
+        loadAllProperties = getattr(outputSet, "loadAllProperties", None)
+        if not callable(loadAllProperties):
+            return
+        try:
+            loadAllProperties()
+        except Exception:
+            getSize = getattr(outputSet, "getSize", None)
+            if callable(getSize) and getSize() == 0:
+                return
+            raise
+
+    @staticmethod
     def _getOutputIds(outputSet):
         if outputSet is None:
             return set()
@@ -358,9 +374,7 @@ class XmippStreamingBase:
                                factoryArgs=()):
         outputSet = getattr(self, outputName, None)
         if outputSet is not None:
-            loadAllProperties = getattr(outputSet, "loadAllProperties", None)
-            if callable(loadAllProperties):
-                loadAllProperties()
+            self._loadOutputProperties(outputSet)
 
             enableAppend = getattr(outputSet, "enableAppend", None)
             if callable(enableAppend):
@@ -381,9 +395,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return set()
 
-        loadAllProperties = getattr(outputSet, "loadAllProperties", None)
-        if callable(loadAllProperties):
-            loadAllProperties()
+        self._loadOutputProperties(outputSet)
 
         return self._getOutputIds(outputSet)
 
@@ -393,9 +405,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return 0
 
-        loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
-        if callable(loadAllProperties):
-            loadAllProperties()
+        self._loadOutputProperties(outputSet)
 
         getSize = getattr(outputSet, 'getSize', None)
         if callable(getSize):
@@ -437,9 +447,7 @@ class XmippStreamingBase:
         if outputSet is None:
             return set()
 
-        loadAllProperties = getattr(outputSet, "loadAllProperties", None)
-        if callable(loadAllProperties):
-            loadAllProperties()
+        self._loadOutputProperties(outputSet)
 
         persistedIds = XmippStreamingBase._selectLogicalSetItemsByIds(
             outputSet, candidateIds, prepareItem=lambda item: item.getObjId(),

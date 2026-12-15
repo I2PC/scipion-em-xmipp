@@ -37,6 +37,7 @@ from pwem.protocols import ProtInitialVolume
 from pwem.objects import SetOfClasses2D
 
 from pwem import emlib
+from xmipp3 import base as xmippBase  # isMdEmpty: from the binding, not in emlib
 from xmipp3.convert import (writeSetOfClasses2D, readSetOfVolumes,
                             writeSetOfParticles)
 from xmipp3.base import  isXmippCudaPresent
@@ -712,7 +713,7 @@ class XmippProtRansac(ProtInitialVolume):
             self._log.info("Best volume %d = %s" % (indx, fnBestAngles))
             if not self.useAll:
                 self.runJob("xmipp_metadata_utilities","-i %s -o %s --query select \"maxCC>%f \" --mode append" %(fnBestAnglesOut,fnBestAnglesOut,threshold))
-                if not emlib.isMdEmpty(fnBestAnglesOut):
+                if not xmippBase.isMdEmpty(fnBestAnglesOut):
                     indx += 1
             else:
                 indx += 1
