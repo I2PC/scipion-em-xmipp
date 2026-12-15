@@ -57,7 +57,7 @@ jobs:
       env:
         XMIPP3_INSTALL_CONDA_DEPENDENCIES: "ON"
       run: |
-        git clone --branch omad_xmipp3_env \
+        git clone --branch main \
           https://github.com/I2PC/xmipp3.git xmipp-TestEnv
         cd xmipp-TestEnv
         
