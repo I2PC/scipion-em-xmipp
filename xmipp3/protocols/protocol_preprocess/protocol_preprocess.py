@@ -525,8 +525,10 @@ class XmippProtPreprocessParticles(XmippProcessParticles):
     
     def _summary(self):
         summary = []
-        summary.append("Input particles: %s"
-                        % self.inputParticles.get().getFileName())
+        # Not the Set's file name: asking for it makes some storages write a whole copy
+        inputParticles = self.inputParticles.get()
+        summary.append("Input particles: %s (%d)"
+                       % (inputParticles.getNameId(), inputParticles.getSize()))
         
         if not hasattr(self, 'outputParticles'):
             summary.append("Output particles not ready yet.")

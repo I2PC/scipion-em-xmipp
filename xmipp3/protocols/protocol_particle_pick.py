@@ -286,10 +286,12 @@ class XmippProtParticlePicking(ProtParticlePicking, XmippProtocol):
         """The Particle Picking process is realized for a set of micrographs"""
         # Get pointer to input micrographs
         self.inputMics = self.inputMicrographs.get()
-        micFn = self.inputMics.getFileName()
 
         # Launch Particle Picking GUI
         if not self.importFolder.hasValue():
+            # The picker program reads the Set's file; asked for only then,
+            # since some storages write a whole copy to give one
+            micFn = self.inputMics.getFileName()
             self._insertFunctionStep('launchParticlePickGUIStep', micFn,
                                       interactive=self.doInteractive)
         else: # This is only used for test purposes
