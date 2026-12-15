@@ -52,6 +52,7 @@ from .protocol_average_estimation_gmm import (
     WEIGHT_COLUMN_TO_ATTRIBUTE,
     EstimatorType,
     add_estimator_section,
+    build_estimator_args,
 )
 
 
@@ -289,39 +290,7 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
             f"--out-original-avgs '{self._getRawConeAveragesPath()}' "
         )
 
-        if self.gmmReweighting.get():
-            args += "--gmm "
-            args += f"--estimator-max-iter {self.internalEstimatorIterations.get()} "
-            args += f"--gmm-external-max-iter {self.gmmIterations.get()} "
-            
-            args += f"--gmm-initial-bad-weight {self.gmmInitialBadWeight.get()} "
-            args += f"--gmm-initial-bad-quantile {self.gmmInitialBadQuantile.get()} "
-
-            if self.checkDegenerateGmm.get():
-                args += "--gmm-check-degenerate "
-                args += f"--gmm-min-component-sep {self.gmmMinSep.get()} "
-                args += f"--gmm-min-good-weight {self.gmmMinWeight.get()} "
-            else:
-                args += "--no-gmm-check-degenerate "
-
-            if self.saveGmmFits.get():
-                args += (
-                    f"--out-gmm-diagnostics {self._getGmmDiagnosticsPath()} "
-                )
-        else:
-            args += "--no-gmm "
-            args += f"--estimator-max-iter {self.estimatorIterations.get()} "
-
-
-        estimatorType = self._getEstimatorType()
-        if estimatorType == "fourier_masked":
-            args += "fourier_irls "
-            args += "--weight-approach per-image "
-            args += "--lowpass-mask "
-            args += f"--lowpass-mask-cutoff {self.lowpassCutoff.get()} "
-        else:
-            args += f"{estimatorType.label} "
-
+        args += build_estimator_args(self)
         self.runJob(
             "xmipp_gmm_average_estimation", args, env=env, numberOfMpi=1
         )

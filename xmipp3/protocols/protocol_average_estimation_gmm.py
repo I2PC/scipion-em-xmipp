@@ -24,6 +24,7 @@
 # *
 # ******************************************************************************
 from pathlib import Path
+from shlex import join
 from typing import Union, Dict, List
 from enum import IntEnum
 
@@ -37,7 +38,15 @@ from pwem.objects import SetOfClasses2D
 from pyworkflow import VERSION_3_0
 from pyworkflow.object import Float
 from pyworkflow.protocol import LEVEL_ADVANCED
-from pyworkflow.protocol.params import PointerParam, IntParam, BooleanParam, EnumParam, FloatParam
+from pyworkflow.protocol.params import (
+    BooleanParam,
+    EnumParam,
+    FloatParam,
+    GE,
+    IntParam,
+    PointerParam,
+    Range,
+)
 from pyworkflow.constants import BETA
 from xmipp3.base import XmippProtocol
 
@@ -59,6 +68,7 @@ class EstimatorType(IntEnum):
 ROBUST_WEIGHT_COL = "wRobust"
 STD_ROBUST_WEIGHT_COL = "wRobustStd"
 GMM_WEIGHT_COL = "wRobustGmm"
+GMM_DISTANCE_ACTIONS = ("fallback", "error")
 
 WEIGHT_COLUMN_TO_ATTRIBUTE = {
     ROBUST_WEIGHT_COL: "_xmippRobustWeight",
@@ -129,16 +139,40 @@ def add_estimator_section(form):
         label="GMM iterations",
     )
     form.addParam(
+        "gmmMinParticles",
+        IntParam,
+        condition=gmm_condition,
+        default=50,
+        validators=[GE(0)],
+        help=(
+            "Below this particle count, use unit GMM weights and the ordinary mean. "
+            "Use 0 to disable the cutoff. The two-component model needs at least two distances."
+        ),
+        label="Minimum GMM particles",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmDegenerateDistanceAction",
+        EnumParam,
+        condition=gmm_condition,
+        default=0,
+        choices=[action.capitalize() for action in GMM_DISTANCE_ACTIONS],
+        help=(
+            "For a group that meets the particle count cutoff, choose what to do if "
+            "the distances have nonfinite spread or a range below 1e-8. Fallback uses "
+            "unit GMM weights and the ordinary mean. Error stops averaging."
+        ),
+        label="Degenerate GMM distances",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
         "checkDegenerateGmm",
         BooleanParam,
         condition=gmm_condition,
         default=True,
         help=(
-            "If using a GMM-type estimator, this option makes sure the GMM model "
-            "is checked for degeneracy after the last iteration in each class. "
-            "The model is considered degenerate if the two GMM components are too "
-            "close together, or if the component associated with good particles "
-            "has too little weight."
+            "Apply the component separation and good-component weight thresholds "
+            "after each GMM fit. The particle count and distance checks are independent."
         ),
         label="Check GMM degeneracy?",
         expertLevel=LEVEL_ADVANCED,
@@ -148,7 +182,8 @@ def add_estimator_section(form):
         FloatParam,
         condition=gmm_condition,
         default=0.05,
-        help="Minimum relative separation between GMM components.",
+        validators=[GE(0)],
+        help="Minimum relative separation between GMM components. Use 0 to disable this threshold.",
         label="Minimum GMM separation",
         expertLevel=LEVEL_ADVANCED,
     )
@@ -157,7 +192,8 @@ def add_estimator_section(form):
         FloatParam,
         condition=gmm_condition,
         default=0.6,
-        help="Minimum weight for the good component of the GMM.",
+        validators=[Range(0, 1)],
+        help="Minimum weight for the good component of the GMM. Use 0 to disable this threshold.",
         label="Minimum GMM good weight",
         expertLevel=LEVEL_ADVANCED,
     )
@@ -183,6 +219,44 @@ def add_estimator_section(form):
         expertLevel=LEVEL_ADVANCED,
         label="Initial bad component mean"
     )
+
+
+def build_estimator_args(protocol):
+    if protocol.gmmReweighting.get():
+        args = [
+            "--gmm",
+            "--estimator-max-iter", str(protocol.internalEstimatorIterations.get()),
+            "--gmm-external-max-iter", str(protocol.gmmIterations.get()),
+            "--gmm-initial-bad-weight", str(protocol.gmmInitialBadWeight.get()),
+            "--gmm-initial-bad-quantile", str(protocol.gmmInitialBadQuantile.get()),
+            "--gmm-min-particles", str(protocol.gmmMinParticles.get()),
+            "--gmm-degenerate-distance-action",
+            GMM_DISTANCE_ACTIONS[protocol.gmmDegenerateDistanceAction.get()],
+        ]
+        if protocol.checkDegenerateGmm.get():
+            args += [
+                "--gmm-check-degenerate",
+                "--gmm-min-component-sep", str(protocol.gmmMinSep.get()),
+                "--gmm-min-good-weight", str(protocol.gmmMinWeight.get()),
+            ]
+        else:
+            args.append("--no-gmm-check-degenerate")
+        if protocol.saveGmmFits.get():
+            args += ["--out-gmm-diagnostics", str(protocol._getGmmDiagnosticsPath())]
+    else:
+        args = ["--no-gmm", "--estimator-max-iter", str(protocol.estimatorIterations.get())]
+
+    estimator = protocol._getEstimatorType()
+    if estimator == EstimatorType.FOURIER_MASKED:
+        args += [
+            "fourier_irls",
+            "--weight-approach", "per-image",
+            "--lowpass-mask",
+            "--lowpass-mask-cutoff", str(protocol.lowpassCutoff.get()),
+        ]
+    else:
+        args.append(estimator.label)
+    return join(args)
 
 
 class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
@@ -491,36 +565,7 @@ class XmippProtAverageEstimationGmm(ProtClassify2D, XmippProtocol):
             f"--device {device} "
         )
 
-        if self.gmmReweighting.get():
-            args += "--gmm "
-            args += f"--estimator-max-iter {self.internalEstimatorIterations.get()} "
-            args += f"--gmm-external-max-iter {self.gmmIterations.get()} "
-
-            args += f"--gmm-initial-bad-weight {self.gmmInitialBadWeight.get()} "
-            args += f"--gmm-initial-bad-quantile {self.gmmInitialBadQuantile.get()} "
-
-            if self.checkDegenerateGmm.get():
-                args += "--gmm-check-degenerate "
-                args += f"--gmm-min-component-sep {self.gmmMinSep.get()} "
-                args += f"--gmm-min-good-weight {self.gmmMinWeight.get()} "
-            else:
-                args += "--no-gmm-check-degenerate "
-
-            if self.saveGmmFits.get():
-                args += f"--out-gmm-diagnostics {self._getGmmDiagnosticsPath()} "
-        else:
-            args += "--no-gmm "
-            args += f"--estimator-max-iter {self.estimatorIterations.get()} "
-
-        estimatorType = self._getEstimatorType()
-        if estimatorType == EstimatorType.FOURIER_MASKED:
-            args += "fourier_irls "
-            args += "--weight-approach per-image "
-            args += "--lowpass-mask "
-            args += f"--lowpass-mask-cutoff {self.lowpassCutoff.get()} "
-        else:
-            args += f"{estimatorType.label} "
-
+        args += build_estimator_args(self)
         self.runJob("xmipp_gmm_average_estimation", args, env=env, numberOfMpi=1)
 
     def createOutputStep(self):
