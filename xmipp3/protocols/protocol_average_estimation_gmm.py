@@ -69,6 +69,8 @@ ROBUST_WEIGHT_COL = "wRobust"
 STD_ROBUST_WEIGHT_COL = "wRobustStd"
 GMM_WEIGHT_COL = "wRobustGmm"
 GMM_DISTANCE_ACTIONS = ("fallback", "error")
+GMM_DEGENERACY_CHECK_TIMINGS = ("each-iteration", "final")
+GMM_WEIGHT_MODES = ("peak", "raw")
 
 WEIGHT_COLUMN_TO_ATTRIBUTE = {
     ROBUST_WEIGHT_COL: "_xmippRobustWeight",
@@ -104,6 +106,7 @@ def add_estimator_section(form):
         for estimator_type in EstimatorType
     }
     gmm_condition = "bool(gmmReweighting)"
+    quantile_condition = f"{gmm_condition} and gmmInitialization == 0"
     
     form.addParam(
         "estimatorIterations",
@@ -135,8 +138,18 @@ def add_estimator_section(form):
         IntParam,
         condition=gmm_condition,
         default=10,
-        help="Number of GMM iterations",
-        label="GMM iterations",
+        help="Maximum number of distance, GMM fit, and reference update cycles.",
+        label="GMM outer iterations",
+    )
+    form.addParam(
+        "gmmInternalIterations",
+        IntParam,
+        condition=gmm_condition,
+        default=25,
+        validators=[GE(1)],
+        help="Maximum number of EM iterations within each GMM fit.",
+        label="GMM EM iterations per fit",
+        expertLevel=LEVEL_ADVANCED,
     )
     form.addParam(
         "gmmMinParticles",
@@ -171,10 +184,23 @@ def add_estimator_section(form):
         condition=gmm_condition,
         default=True,
         help=(
-            "Apply the component separation and good-component weight thresholds "
-            "after each GMM fit. The particle count and distance checks are independent."
+            "Apply the component separation and good-component weight thresholds. "
+            "The particle count and distance checks are independent."
         ),
         label="Check GMM degeneracy?",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmDegeneracyCheckTiming",
+        EnumParam,
+        condition=f"{gmm_condition} and bool(checkDegenerateGmm)",
+        default=0,
+        choices=["After each fit", "Final fit only"],
+        help=(
+            "Choose when to apply the component separation and good-component weight thresholds. "
+            "Other GMM safeguards still apply each iteration."
+        ),
+        label="GMM degeneracy check timing",
         expertLevel=LEVEL_ADVANCED,
     )
     form.addParam(
@@ -198,9 +224,52 @@ def add_estimator_section(form):
         expertLevel=LEVEL_ADVANCED,
     )
     form.addParam(
-        "gmmInitialBadWeight",
+        "gmmWeightMode",
+        EnumParam,
+        condition=gmm_condition,
+        default=0,
+        choices=["Monotonic (peak correction)", "Raw posterior probabilities"],
+        help="Choose the GMM weights used for each reference update and the final output.",
+        label="GMM particle weights",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmReferenceWeightEpsilon",
         FloatParam,
         condition=gmm_condition,
+        default=0.0,
+        validators=[GE(0)],
+        help="Value added to the weight sum for each GMM reference update.",
+        label="GMM reference weight epsilon",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmInitialization",
+        EnumParam,
+        condition=gmm_condition,
+        default=0,
+        choices=["Quantiles", "Seeded"],
+        help=(
+            "Initialize component means from weight quantiles or from two particle distances "
+            "selected using a seed."
+        ),
+        label="GMM initialization",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmInitializationSeed",
+        IntParam,
+        condition=f"{gmm_condition} and gmmInitialization == 1",
+        default=42,
+        validators=[Range(-(2**63), 2**64 - 1)],
+        help="PyTorch seed used to choose the two initial component means in each group.",
+        label="GMM initialization seed",
+        expertLevel=LEVEL_ADVANCED,
+    )
+    form.addParam(
+        "gmmInitialBadWeight",
+        FloatParam,
+        condition=quantile_condition,
         default=0.05,
         help="Initial weight for the GMM component with a lower mean weight",
         expertLevel=LEVEL_ADVANCED,
@@ -209,7 +278,7 @@ def add_estimator_section(form):
     form.addParam(
         "gmmInitialBadQuantile",
         FloatParam,
-        condition=gmm_condition,
+        condition=quantile_condition,
         default=0.05,
         help=(
             "Quantile used to calculate the mean for the GMM component with a "
@@ -222,7 +291,7 @@ def add_estimator_section(form):
     form.addParam(
         "customGmmInitialGoodQuantile",
         BooleanParam,
-        condition=gmm_condition,
+        condition=quantile_condition,
         default=False,
         help="Use a custom weight quantile for the good component mean. Auto uses the median.",
         expertLevel=LEVEL_ADVANCED,
@@ -231,7 +300,7 @@ def add_estimator_section(form):
     form.addParam(
         "gmmInitialGoodQuantile",
         FloatParam,
-        condition=f"{gmm_condition} and bool(customGmmInitialGoodQuantile)",
+        condition=f"{quantile_condition} and bool(customGmmInitialGoodQuantile)",
         default=0.5,
         help=(
             "Weight quantile used to initialize the good component mean. "
@@ -244,24 +313,49 @@ def add_estimator_section(form):
 
 def build_estimator_args(protocol):
     if protocol.gmmReweighting.get():
+        seeded_initialization = protocol.getAttributeValue("gmmInitialization", 0) == 1
         args = [
             "--gmm",
             "--estimator-max-iter", str(protocol.internalEstimatorIterations.get()),
             "--gmm-external-max-iter", str(protocol.gmmIterations.get()),
-            "--gmm-initial-bad-weight", str(protocol.gmmInitialBadWeight.get()),
-            "--gmm-initial-bad-quantile", str(protocol.gmmInitialBadQuantile.get()),
+        ]
+        if seeded_initialization:
+            args += [
+                "--no-gmm-initialize-params",
+                "--estimator-random-state", str(protocol.gmmInitializationSeed.get()),
+            ]
+        else:
+            args += [
+                "--gmm-initial-bad-weight", str(protocol.gmmInitialBadWeight.get()),
+                "--gmm-initial-bad-quantile", str(protocol.gmmInitialBadQuantile.get()),
+            ]
+        args += [
             "--gmm-min-particles", str(protocol.gmmMinParticles.get()),
             "--gmm-degenerate-distance-action",
             GMM_DISTANCE_ACTIONS[protocol.gmmDegenerateDistanceAction.get()],
         ]
-        if protocol.getAttributeValue("customGmmInitialGoodQuantile", False):
+        if not seeded_initialization and protocol.getAttributeValue(
+            "customGmmInitialGoodQuantile", False
+        ):
             args += ["--gmm-initial-good-quantile", str(protocol.gmmInitialGoodQuantile.get())]
+        em_iterations = protocol.getAttributeValue("gmmInternalIterations", 25)
+        if em_iterations != 25:
+            args += ["--gmm-internal-max-iter", str(em_iterations)]
+        weight_mode = protocol.getAttributeValue("gmmWeightMode", 0)
+        if weight_mode != 0:
+            args += ["--gmm-weight-mode", GMM_WEIGHT_MODES[weight_mode]]
+        reference_epsilon = protocol.getAttributeValue("gmmReferenceWeightEpsilon", 0.0)
+        if reference_epsilon != 0.0:
+            args += ["--gmm-reference-weight-epsilon", str(reference_epsilon)]
         if protocol.checkDegenerateGmm.get():
             args += [
                 "--gmm-check-degenerate",
                 "--gmm-min-component-sep", str(protocol.gmmMinSep.get()),
                 "--gmm-min-good-weight", str(protocol.gmmMinWeight.get()),
             ]
+            timing = protocol.getAttributeValue("gmmDegeneracyCheckTiming", 0)
+            if timing != 0:
+                args += ["--gmm-degeneracy-check-timing", GMM_DEGENERACY_CHECK_TIMINGS[timing]]
         else:
             args.append("--no-gmm-check-degenerate")
         if protocol.saveGmmFits.get():
