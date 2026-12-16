@@ -217,7 +217,28 @@ def add_estimator_section(form):
             "the provided quantile should be between 0 and 0.5."
         ),
         expertLevel=LEVEL_ADVANCED,
-        label="Initial bad component mean"
+        label="Initial bad mean quantile"
+    )
+    form.addParam(
+        "customGmmInitialGoodQuantile",
+        BooleanParam,
+        condition=gmm_condition,
+        default=False,
+        help="Use a custom weight quantile for the good component mean. Auto uses the median.",
+        expertLevel=LEVEL_ADVANCED,
+        label="Custom good mean quantile?",
+    )
+    form.addParam(
+        "gmmInitialGoodQuantile",
+        FloatParam,
+        condition=f"{gmm_condition} and bool(customGmmInitialGoodQuantile)",
+        default=0.5,
+        help=(
+            "Weight quantile used to initialize the good component mean. "
+            "It must be greater than the initial bad mean quantile and at most 1."
+        ),
+        expertLevel=LEVEL_ADVANCED,
+        label="Initial good mean quantile",
     )
 
 
@@ -233,6 +254,8 @@ def build_estimator_args(protocol):
             "--gmm-degenerate-distance-action",
             GMM_DISTANCE_ACTIONS[protocol.gmmDegenerateDistanceAction.get()],
         ]
+        if protocol.getAttributeValue("customGmmInitialGoodQuantile", False):
+            args += ["--gmm-initial-good-quantile", str(protocol.gmmInitialGoodQuantile.get())]
         if protocol.checkDegenerateGmm.get():
             args += [
                 "--gmm-check-degenerate",
