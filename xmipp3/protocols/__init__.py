@@ -135,3 +135,4 @@ from .protocol_deep_hand import XmippProtDeepHand
 from .protocol_compute_likelihood import XmippProtComputeLikelihood
 from .protocol_average_estimation_gmm import XmippProtAverageEstimationGmm
 from .protocol_cone_averaging import XmippProtConeAveraging
+from .protocol_cone_subset_averaging import XmippProtConeSubsetAveraging
