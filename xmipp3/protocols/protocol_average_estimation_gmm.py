@@ -107,11 +107,23 @@ def add_estimator_section(form):
     }
     gmm_condition = "bool(gmmReweighting)"
     quantile_condition = f"{gmm_condition} and gmmInitialization == 0"
-    
+
+    form.addParam(
+        "gmmFallbackEstimator",
+        BooleanParam,
+        condition=gmm_condition,
+        default=False,
+        label="Use estimator on GMM failure?",
+        help=(
+            "If a GMM fit fails or there are too few particles, use the selected "
+            "estimator without GMM reweighting, starting from the original mean. "
+            "Use the estimator iterations parameter for this fallback."
+        ),
+    )
     form.addParam(
         "estimatorIterations",
         IntParam,
-        condition="not(" + gmm_condition + ")",
+        condition=f"not({gmm_condition}) or bool(gmmFallbackEstimator)",
         default=30,
         help="Number of estimator iterations",
         label="Estimator iterations"
@@ -158,7 +170,7 @@ def add_estimator_section(form):
         default=50,
         validators=[GE(0)],
         help=(
-            "Below this particle count, use unit GMM weights and the ordinary mean. "
+            "Below this particle count, use the configured fallback. "
             "Use 0 to disable the cutoff. The two-component model needs at least two distances."
         ),
         label="Minimum GMM particles",
@@ -172,8 +184,8 @@ def add_estimator_section(form):
         choices=[action.capitalize() for action in GMM_DISTANCE_ACTIONS],
         help=(
             "For a group that meets the particle count cutoff, choose what to do if "
-            "the distances have nonfinite spread or a range below 1e-8. Fallback uses "
-            "unit GMM weights and the ordinary mean. Error stops averaging."
+            "the distances have nonfinite spread or a range below 1e-8. "
+            "Fallback uses the configured fallback estimate. Error stops averaging."
         ),
         label="Degenerate GMM distances",
         expertLevel=LEVEL_ADVANCED,
@@ -319,6 +331,10 @@ def build_estimator_args(protocol):
             "--estimator-max-iter", str(protocol.internalEstimatorIterations.get()),
             "--gmm-external-max-iter", str(protocol.gmmIterations.get()),
         ]
+        if protocol.getAttributeValue("gmmFallbackEstimator", False):
+            args += [
+                "--gmm-fallback-estimator-max-iter", str(protocol.estimatorIterations.get()),
+            ]
         if seeded_initialization:
             args += [
                 "--no-gmm-initialize-params",
