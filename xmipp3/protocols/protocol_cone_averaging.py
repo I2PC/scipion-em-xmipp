@@ -24,6 +24,7 @@
 # *
 # ******************************************************************************
 
+import json
 from pathlib import Path
 from typing import Dict, Union, Set
 
@@ -38,6 +39,9 @@ from pyworkflow.protocol.params import (
     PointerParam,
     IntParam,
     BooleanParam,
+    FloatParam,
+    GT,
+    LE,
     StringParam,
 )
 from pyworkflow.constants import BETA
@@ -125,6 +129,24 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
             label="Save GMM fits?",
             expertLevel=LEVEL_ADVANCED,
         )
+        form.addParam(
+            "selectBestWorst",
+            BooleanParam,
+            default=False,
+            label="Output best and worst particles?",
+            help="Create two additional sets of particles with the highest and lowest "
+            "final weights from each cone (GMM weights when enabled).",
+        )
+        form.addParam(
+            "selectionPercentage",
+            FloatParam,
+            default=10.0,
+            condition="selectBestWorst",
+            validators=[GT(0), LE(100)],
+            label="Percentage of particles (%)",
+            help="Percentage to select at each end of each cone, rounded up to a "
+            "whole particle. The two sets may overlap for small cones or large percentages.",
+        )
 
         add_estimator_section(form)
         
@@ -174,6 +196,9 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
 
     def _getAveragingOutputStarPath(self):
         return self._getTmpPath("particlesWithWeights.star")
+
+    def _getSelectionPath(self):
+        return self._getTmpPath("selectedParticles.json")
 
     def _getParticleStackPath(self):
         return self._getTmpPath("preparedParticles.mrcs")
@@ -290,6 +315,11 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
             f"--out-original-avgs '{self._getRawConeAveragesPath()}' "
         )
 
+        if self.getAttributeValue("selectBestWorst", False):
+            args += (
+                f"--out-selection '{self._getSelectionPath()}' "
+                f"--selection-percentage {self.selectionPercentage.get()} "
+            )
         args += build_estimator_args(self)
         self.runJob(
             "xmipp_gmm_average_estimation", args, env=env, numberOfMpi=1
@@ -367,6 +397,35 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
 
         self._defineOutputs(outputClasses_standard=standardClasses)
         self._defineSourceRelation(outputParticles, standardClasses)
+
+        if self.getAttributeValue("selectBestWorst", False):
+            self._createSelectedParticles(outputParticles)
+
+    def _createSelectedParticles(self, particles):
+        with open(self._getSelectionPath()) as selectionFile:
+            selection = json.load(selectionFile)
+
+        bestIds = set(selection["best"])
+        worstIds = set(selection["worst"])
+
+        bestParticles = self._createSetOfParticles(suffix="_best")
+        bestParticles.copyInfo(particles)
+        worstParticles = self._createSetOfParticles(suffix="_worst")
+        worstParticles.copyInfo(particles)
+
+        for particle in particles:
+            itemId = particle.getObjId()
+            if itemId in bestIds:
+                bestParticles.append(particle.clone())
+            if itemId in worstIds:
+                worstParticles.append(particle.clone())
+
+        self._defineOutputs(
+            outputParticles_best=bestParticles,
+            outputParticles_worst=worstParticles,
+        )
+        self._defineSourceRelation(particles, bestParticles)
+        self._defineSourceRelation(particles, worstParticles)
 
     def _createOutputClasses(
         self,
