@@ -30,7 +30,7 @@ from typing import Dict, Union, Set
 
 from pwem.protocols import ProtClassify2D
 import pwem.emlib.metadata as md
-from pwem.objects import SetOfClasses2D
+from pwem.objects import Particle, SetOfClasses2D
 
 from pyworkflow import VERSION_3_0
 from pyworkflow.object import Float
@@ -138,10 +138,19 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
             "final weights from each cone (GMM weights when enabled).",
         )
         form.addParam(
+            "saveBestWorstAverages",
+            BooleanParam,
+            default=False,
+            label="Output best and worst averages?",
+            help="Create two sets of averages from the highest and lowest weight "
+            "particles in each cone. Each average is the arithmetic mean of the "
+            "selected cone-aligned images.",
+        )
+        form.addParam(
             "selectionPercentage",
             FloatParam,
             default=10.0,
-            condition="selectBestWorst",
+            condition="selectBestWorst or saveBestWorstAverages",
             validators=[GT(0), LE(100)],
             label="Percentage of particles (%)",
             help="Percentage to select at each end of each cone, rounded up to a "
@@ -208,6 +217,12 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
 
     def _getRawConeAveragesPath(self):
         return self._getExtraPath("rawConeAverages.mrcs")
+
+    def _getBestConeAveragesPath(self):
+        return self._getExtraPath("bestConeAverages.mrcs")
+
+    def _getWorstConeAveragesPath(self):
+        return self._getExtraPath("worstConeAverages.mrcs")
 
     def _getParticleMdPath(self):
         return self._getTmpPath("preparedParticles.xmd")
@@ -315,10 +330,16 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
             f"--out-original-avgs '{self._getRawConeAveragesPath()}' "
         )
 
-        if self.getAttributeValue("selectBestWorst", False):
+        selectParticles = self.getAttributeValue("selectBestWorst", False)
+        saveAverages = self.getAttributeValue("saveBestWorstAverages", False)
+        if selectParticles or saveAverages:
+            args += f"--selection-percentage {self.selectionPercentage.get()} "
+        if selectParticles:
+            args += f"--out-selection '{self._getSelectionPath()}' "
+        if saveAverages:
             args += (
-                f"--out-selection '{self._getSelectionPath()}' "
-                f"--selection-percentage {self.selectionPercentage.get()} "
+                f"--out-best-avgs '{self._getBestConeAveragesPath()}' "
+                f"--out-worst-avgs '{self._getWorstConeAveragesPath()}' "
             )
         args += build_estimator_args(self)
         self.runJob(
@@ -400,6 +421,31 @@ class XmippProtConeAveraging(ProtClassify2D, XmippProtocol):
 
         if self.getAttributeValue("selectBestWorst", False):
             self._createSelectedParticles(outputParticles)
+
+        if self.getAttributeValue("saveBestWorstAverages", False):
+            bestAverages = self._createSelectedAverages(
+                classIndex, self._getBestConeAveragesPath(), "_best"
+            )
+            worstAverages = self._createSelectedAverages(
+                classIndex, self._getWorstConeAveragesPath(), "_worst"
+            )
+            self._defineOutputs(
+                outputAverages_best=bestAverages,
+                outputAverages_worst=worstAverages,
+            )
+            self._defineSourceRelation(outputParticles, bestAverages)
+            self._defineSourceRelation(outputParticles, worstAverages)
+
+    def _createSelectedAverages(self, classIndex, averagesPath, suffix):
+        averages = self._createSetOfAverages(suffix=suffix)
+        averages.setSamplingRate(self.inputParticles.get().getSamplingRate())
+        for classId, index in classIndex.items():
+            average = Particle()
+            average.setObjId(classId)
+            average.setClassId(classId)
+            average.setLocation(index, averagesPath)
+            averages.append(average)
+        return averages
 
     def _createSelectedParticles(self, particles):
         with open(self._getSelectionPath()) as selectionFile:
